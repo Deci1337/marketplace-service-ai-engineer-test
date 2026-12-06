@@ -23,6 +23,7 @@ class Settings:
     mapping_ttl_sec: float
     stale_run_sec: float
     stale_file_sec: float
+    not_found_warn: int
     db_path: str
     log_dir: str
     host: str
@@ -52,6 +53,7 @@ class Settings:
             mapping_ttl_sec=float(os.getenv("MAPPING_TTL_SEC", "600")),
             stale_run_sec=float(os.getenv("STALE_RUN_SEC", "180")),
             stale_file_sec=float(os.getenv("STALE_FILE_SEC", "600")),
+            not_found_warn=int(os.getenv("NOT_FOUND_WARN", "50")),
             db_path=os.getenv("DB_PATH", "data/stocksync.db"),
             log_dir=os.getenv("LOG_DIR", "logs"),
             host=os.getenv("HOST", "0.0.0.0"),

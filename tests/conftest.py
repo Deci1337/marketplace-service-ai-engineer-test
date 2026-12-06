@@ -21,6 +21,7 @@ def settings(tmp_path):
         mapping_ttl_sec=600,
         stale_run_sec=180,
         stale_file_sec=600,
+        not_found_warn=50,
         db_path=str(tmp_path / "db.sqlite"),
         log_dir=str(tmp_path / "logs"),
         host="127.0.0.1",

@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import Settings
-from .csv_parser import FileFormatError, decode, parse_stocks
+from .csv_parser import MAX_AMOUNT, FileFormatError, decode, parse_stocks
 from .storage import Problem, RunReport, Store
 from .wb_client import WBClient, WBError
 
@@ -70,19 +70,50 @@ class Syncer:
             return
 
         warehouse_id = self._warehouse()
+        items = self._items_by_size(parsed.stocks, {b.barcode for b in parsed.bad_rows}, report)
+        for i in range(0, len(items), self.s.batch_size):
+            self._send_batch(warehouse_id, items[i:i + self.s.batch_size], report)
+        # ~20 баркодов, которых нет на WB, — норма (заказчик): показываем, но статус не портим
+        serious = [p for p in report.problems if p.kind != "not_found"]
+        report.status = "ok" if not serious and report.not_found <= self.s.not_found_warn else "partial"
+
+    def _items_by_size(self, stocks: dict[str, int], bad_barcodes: set[str],
+                       report: RunReport) -> list[tuple[str, int, int]]:
+        """Остаток на WB хранится на размер (chrtId), а у размера бывает несколько баркодов
+        (старая и новая этикетка). Товар лежит вместе — остатки баркодов складываем.
+        Если по одному из баркодов размера данных нет или они плохие — размер не трогаем."""
         mapping = self._mapping()
-        items: list[tuple[str, int, int]] = []  # (баркод, chrtId, остаток)
-        for barcode, amount in sorted(parsed.stocks.items()):
+        by_chrt: dict[int, list[str]] = {}
+        for barcode, chrt_id in mapping.items():
+            by_chrt.setdefault(chrt_id, []).append(barcode)
+
+        items: list[tuple[str, int, int]] = []  # (баркоды, chrtId, остаток)
+        done: set[int] = set()
+        for barcode, amount in sorted(stocks.items()):
             chrt_id = mapping.get(barcode)
             if chrt_id is None:
                 report.not_found += 1
                 report.problems.append(Problem("not_found", barcode, str(amount), "баркод не найден в карточках WB"))
-            else:
-                items.append((barcode, chrt_id, amount))
-
-        for i in range(0, len(items), self.s.batch_size):
-            self._send_batch(warehouse_id, items[i:i + self.s.batch_size], report)
-        report.status = "ok" if not report.problems else "partial"
+                continue
+            if chrt_id in done:
+                continue
+            done.add(chrt_id)
+            siblings = sorted(by_chrt[chrt_id])
+            label = "+".join(siblings)
+            values = ", ".join(f"{b}={stocks.get(b, '?')}" for b in siblings)
+            bad = [b for b in siblings if b in bad_barcodes]
+            absent = [b for b in siblings if b not in stocks and b not in bad_barcodes]
+            if bad or absent:
+                why = (f"плохая строка у баркода {', '.join(bad)}" if bad
+                       else f"баркода {', '.join(absent)} нет в файле")
+                report.problems.append(Problem("skipped", label, values, f"размер не обновлён: {why}"))
+                continue
+            total = sum(stocks[b] for b in siblings)
+            if total > MAX_AMOUNT:
+                report.problems.append(Problem("skipped", label, values, f"сумма {total} больше {MAX_AMOUNT}"))
+                continue
+            items.append((label, chrt_id, total))
+        return items
 
     def _send_batch(self, warehouse_id: int, batch: list[tuple[str, int, int]], report: RunReport) -> None:
         report.sent += len(batch)

@@ -158,3 +158,41 @@ def test_run_is_persisted(settings):
     (run,) = store.last_runs()
     assert run["status"] == "partial" and run["updated"] == 1
     assert [p["kind"] for p in store.problems(run["id"])] == ["bad_row", "bad_row"]
+
+
+def csv(*rows):
+    return "\n".join(["баркод;остаток", *rows]) + "\n"
+
+
+def test_barcodes_of_one_size_are_summed(settings):
+    write(settings, csv("old;146", "new;45", "333;3"))
+    c = FakeClient({"old": 9, "new": 9, "333": 3})
+    r = make(settings, c).run_once()
+    assert sorted(c.puts[0][1]) == [(3, 3), (9, 191)]  # один размер — одна позиция с суммой
+    assert r.status == "ok" and r.updated == 2
+
+
+def test_size_skipped_if_sibling_barcode_is_bad(settings):
+    write(settings, csv("old;-3", "new;45", "333;3"))
+    c = FakeClient({"old": 9, "new": 9, "333": 3})
+    r = make(settings, c).run_once()
+    assert c.puts == [(7, [(3, 3)])]
+    (p,) = [p for p in r.problems if p.kind == "skipped"]
+    assert p.barcode == "new+old" and "плохая строка у баркода old" in p.reason
+
+
+def test_size_skipped_if_sibling_barcode_absent_from_file(settings):
+    write(settings, csv("new;45", "333;3"))
+    c = FakeClient({"old": 9, "new": 9, "333": 3})
+    r = make(settings, c).run_once()
+    assert c.puts == [(7, [(3, 3)])]
+    assert r.status == "partial" and "баркода old нет в файле" in r.problems[0].reason
+
+
+def test_few_unknown_barcodes_keep_status_ok(make_settings):
+    s = make_settings(not_found_warn=1)
+    write(s, csv("111;1", "998;1"))
+    assert make(s, FakeClient({"111": 1})).run_once().status == "ok"
+    write(s, csv("111;1", "998;1", "999;1"))
+    assert make(s, FakeClient({"111": 1})).run_once().status == "partial"
+

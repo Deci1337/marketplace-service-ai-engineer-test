@@ -15,7 +15,8 @@ MSK = timezone(timedelta(hours=3))
 RED_STATUSES = {"no_file": "Файла нет", "empty_file": "Файл пустой", "error": "Ошибка прохода"}
 KIND_TITLES = {
     "wb_rejected": "Не приняты WB",
-    "not_found": "Баркод не найден в карточках WB",
+    "skipped": "Размер пропущен (несколько баркодов на размер)",
+    "not_found": "Нет на WB (пропущены)",
     "bad_row": "Плохие строки файла (пропущены)",
 }
 STATUS_TITLES = {"ok": "ок", "partial": "есть проблемы", **{k: v.lower() for k, v in RED_STATUSES.items()}}
@@ -55,8 +56,8 @@ def evaluate(settings: Settings, store: Store, now: datetime) -> Health:
     elif runs[0]["status"] == "partial":
         last = runs[0]
         h.level = "yellow"
-        h.reasons = [f"Не приняты WB: {last['failed']}, не найдены на WB: {last['not_found']}, "
-                     f"плохих строк в файле: {last['rows_bad']}"]
+        h.reasons = [f"Не приняты WB: {last['failed']}, нет на WB: {last['not_found']}, "
+                     f"плохих строк в файле: {last['rows_bad']}; подробности — в списках ниже"]
     return h
 
 
