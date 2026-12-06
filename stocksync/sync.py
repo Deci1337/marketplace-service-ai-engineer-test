@@ -33,7 +33,7 @@ class Syncer:
         self.store = store
         self.now = now
         self.sleep = sleep
-        self._warehouse_id: int | None = None
+        self._warehouses_checked = False
         self._barcode_map: dict[str, int] | None = None
         self._map_fetched_at: datetime | None = None
 
@@ -62,36 +62,45 @@ class Syncer:
             return
         raw, mtime = self._read_stable(path)
         report.file_mtime = datetime.fromtimestamp(mtime, timezone.utc).isoformat()
-        parsed = parse_stocks(decode(raw))
+        parsed = parse_stocks(decode(raw), set(self.s.warehouses))
         report.rows_total = parsed.data_rows
         if parsed.data_rows == 0:
             report.status = "empty_file"
             report.message = f"файл {path} пустой — на WB ничего не отправлено"
             return
         report.rows_bad = len(parsed.bad_rows)
-        report.problems += [Problem("bad_row", b.barcode, b.value, b.reason, b.line) for b in parsed.bad_rows]
-        report.problems += [Problem("zeroed", z.barcode, z.value, z.reason, z.line) for z in parsed.zeroed]
+        report.problems += [Problem("bad_row", b.barcode, b.value, f"[{b.warehouse}] {b.reason}", b.line)
+                            for b in parsed.bad_rows]
+        report.problems += [Problem("zeroed", z.barcode, z.value, f"[{z.warehouse}] {z.reason}", z.line)
+                            for z in parsed.zeroed]
         if not parsed.stocks:
             report.status = "error"
             report.message = "в файле нет ни одной корректной строки — на WB ничего не отправлено"
             return
 
-        warehouse_id = self._warehouse()
-        items = self._items_by_size(parsed.stocks, {b.barcode for b in parsed.bad_rows}, report)
-        items = self._minus_reserved(warehouse_id, items, report)
-        for i in range(0, len(items), self.s.batch_size):
-            self._send_batch(warehouse_id, items[i:i + self.s.batch_size], report)
+        self._check_warehouses()
+        # Все расчёты до первой записи: если заказы не получены, не пишем ни на один склад
+        plan = []
+        for name, warehouse_id in self.s.warehouses.items():
+            stocks = parsed.stocks.get(name)
+            if not stocks:
+                continue  # склада нет в файле — его товары не трогаем, как и товары вне файла
+            bad = {b.barcode for b in parsed.bad_rows if b.warehouse == name}
+            plan.append((name, warehouse_id, self._items_by_size(name, stocks, bad, report)))
+        reserved = self._reserved()
+        for name, warehouse_id, items in plan:
+            items = self._minus_reserved(name, reserved.get(warehouse_id, {}), items, report)
+            for i in range(0, len(items), self.s.batch_size):
+                self._send_batch(name, warehouse_id, items[i:i + self.s.batch_size], report)
         # ~20 баркодов, которых нет на WB, — норма (заказчик): показываем, но статус не портим
         serious = [p for p in report.problems if p.kind not in INFO_KINDS]
         report.status = "ok" if not serious and report.not_found <= self.s.not_found_warn else "partial"
 
-    def _minus_reserved(self, warehouse_id: int, items: list[tuple[str, int, int]],
+    def _minus_reserved(self, name: str, reserved: dict[int, int], items: list[tuple[str, int, int]],
                         report: RunReport) -> list[tuple[str, int, int]]:
         """Собранный, но не отгруженный заказ лежит на полке и есть в выгрузке, а на WB он уже
         продан. Без вычитания мы вернули бы его в продажу и продали второй раз (заказчик).
-        Заказы читаем прямо перед отправкой, чтобы окно гонки с новым заказом было минимальным.
-        Не удалось получить заказы — WBError, проход не отправляет ничего: лучше не обновить, чем перепродать."""
-        reserved = self._reserved_by_size(warehouse_id)
+        Каждый склад вычитает только свои заказы."""
         result = []
         for label, chrt_id, amount in items:
             r = reserved.get(chrt_id, 0)
@@ -100,25 +109,30 @@ class Syncer:
                 if r > amount:
                     report.problems.append(Problem(
                         "over_reserved", label, str(amount),
-                        f"несобранных/неотгруженных заказов {r} больше остатка в файле — на WB отправлен 0"))
+                        f"[{name}] несобранных/неотгруженных заказов {r} больше остатка в файле — на WB отправлен 0"))
             result.append((label, chrt_id, max(0, amount - r)))
         return result
 
-    def _reserved_by_size(self, warehouse_id: int) -> dict[int, int]:
+    def _reserved(self) -> dict[int, dict[int, int]]:
+        """склад -> chrtId -> заказов на полке. Читаем прямо перед отправкой, чтобы окно гонки
+        с новым заказом было минимальным. Не удалось получить заказы — WBError, проход
+        не отправляет ничего: лучше не обновить, чем перепродать."""
         now = int(self.now().timestamp())
+        ours = set(self.s.warehouses.values())
         orders = [o for o in self.client.list_orders(now - ORDERS_LOOKBACK_SEC, now)
-                  if int(o.get("warehouseId", 0)) == warehouse_id]
+                  if int(o.get("warehouseId", 0)) in ours]
         statuses = self.client.order_statuses([int(o["id"]) for o in orders]) if orders else {}
-        reserved: dict[int, int] = {}
+        reserved: dict[int, dict[int, int]] = {}
         for o in orders:
             st = statuses.get(int(o["id"]))
             if st is None:
                 raise WBError(f"нет статуса заказа {o['id']} — не могу посчитать резерв")
             if st.get("supplierStatus") in ON_SHELF_STATUSES and st.get("wbStatus") not in CANCELED_WB_STATUSES:
-                reserved[int(o["chrtId"])] = reserved.get(int(o["chrtId"]), 0) + 1
+                by_chrt = reserved.setdefault(int(o["warehouseId"]), {})
+                by_chrt[int(o["chrtId"])] = by_chrt.get(int(o["chrtId"]), 0) + 1
         return reserved
 
-    def _items_by_size(self, stocks: dict[str, int], bad_barcodes: set[str],
+    def _items_by_size(self, name: str, stocks: dict[str, int], bad_barcodes: set[str],
                        report: RunReport) -> list[tuple[str, int, int]]:
         """Остаток на WB хранится на размер (chrtId), а у размера бывает несколько баркодов
         (старая и новая этикетка). Товар лежит вместе — остатки баркодов складываем.
@@ -134,7 +148,7 @@ class Syncer:
             chrt_id = mapping.get(barcode)
             if chrt_id is None:
                 report.not_found += 1
-                report.problems.append(Problem("not_found", barcode, str(amount), "баркод не найден в карточках WB"))
+                report.problems.append(Problem("not_found", barcode, str(amount), f"[{name}] баркод не найден в карточках WB"))
                 continue
             if chrt_id in done:
                 continue
@@ -147,20 +161,20 @@ class Syncer:
             if bad or absent:
                 why = (f"плохая строка у баркода {', '.join(bad)}" if bad
                        else f"баркода {', '.join(absent)} нет в файле")
-                report.problems.append(Problem("skipped", label, values, f"размер не обновлён: {why}"))
+                report.problems.append(Problem("skipped", label, values, f"[{name}] размер не обновлён: {why}"))
                 continue
             total = sum(stocks[b] for b in siblings)
             if total > MAX_AMOUNT:
-                report.problems.append(Problem("skipped", label, values, f"сумма {total} больше {MAX_AMOUNT}"))
+                report.problems.append(Problem("skipped", label, values, f"[{name}] сумма {total} больше {MAX_AMOUNT}"))
                 continue
             items.append((label, chrt_id, total))
         return items
 
-    def _send_batch(self, warehouse_id: int, batch: list[tuple[str, int, int]], report: RunReport) -> None:
+    def _send_batch(self, name: str, warehouse_id: int, batch: list[tuple[str, int, int]], report: RunReport) -> None:
         report.sent += len(batch)
-        self._put_or_split(warehouse_id, batch, report)
+        self._put_or_split(name, warehouse_id, batch, report)
 
-    def _put_or_split(self, warehouse_id: int, batch: list[tuple[str, int, int]], report: RunReport) -> None:
+    def _put_or_split(self, name: str, warehouse_id: int, batch: list[tuple[str, int, int]], report: RunReport) -> None:
         """Отклонённую из-за товара пачку делим пополам до одного товара: плохой товар находится
         за ~2·log2(1000) ≈ 20 запросов вместо 1000 — при лимите WB это секунды, а не минуты."""
         r = self.client.put_stocks(warehouse_id, [(c, a) for _, c, a in batch])
@@ -169,14 +183,14 @@ class Syncer:
         elif r.status in PER_ITEM_FALLBACK_STATUSES and len(batch) > 1:
             log.warning("пачка из %d товаров отклонена (HTTP %s) — делю пополам", len(batch), r.status)
             mid = len(batch) // 2
-            self._put_or_split(warehouse_id, batch[:mid], report)
-            self._put_or_split(warehouse_id, batch[mid:], report)
+            self._put_or_split(name, warehouse_id, batch[:mid], report)
+            self._put_or_split(name, warehouse_id, batch[mid:], report)
         else:
-            self._fail(report, batch, r.status, r.body)
+            self._fail(name, report, batch, r.status, r.body)
 
     @staticmethod
-    def _fail(report: RunReport, items, status: int | None, body: str) -> None:
-        reason = f"HTTP {status}: {body[:BODY_IN_REASON]}" if status else body[:BODY_IN_REASON]
+    def _fail(name: str, report: RunReport, items, status: int | None, body: str) -> None:
+        reason = f"[{name}] " + (f"HTTP {status}: {body[:BODY_IN_REASON]}" if status else body[:BODY_IN_REASON])
         report.failed += len(items)
         report.problems += [Problem("wb_rejected", b, str(a), reason) for b, _, a in items]
 
@@ -199,20 +213,15 @@ class Syncer:
             self.sleep(1)
         raise OSError(f"файл {path} сейчас пишется — пропускаю проход, повторю через минуту")
 
-    def _warehouse(self) -> int:
-        if self._warehouse_id is not None:
-            return self._warehouse_id
-        warehouses = self.client.list_warehouses()
-        ids = {int(w["id"]): w.get("name", "") for w in warehouses}
-        if self.s.warehouse_id is not None:
-            if self.s.warehouse_id not in ids:
-                raise WBError(f"склад WB_WAREHOUSE_ID={self.s.warehouse_id} не найден, есть: {ids}")
-            self._warehouse_id = self.s.warehouse_id
-        elif len(ids) == 1:
-            self._warehouse_id = next(iter(ids))
-        else:
-            raise WBError(f"у продавца {len(ids)} складов, укажите WB_WAREHOUSE_ID: {ids}")
-        return self._warehouse_id
+    def _check_warehouses(self) -> None:
+        """Все склады из настроек должны быть у продавца: опечатка в id — не пишем никуда."""
+        if self._warehouses_checked:
+            return
+        ids = {int(w["id"]): w.get("name", "") for w in self.client.list_warehouses()}
+        missing = {n: w for n, w in self.s.warehouses.items() if w not in ids}
+        if missing:
+            raise WBError(f"склады WB_WAREHOUSES {missing} не найдены у продавца, есть: {ids}")
+        self._warehouses_checked = True
 
     def _mapping(self) -> dict[str, int]:
         fresh = (self._map_fetched_at is not None

@@ -8,13 +8,31 @@ class ConfigError(Exception):
     pass
 
 
+# Оба склада наши (заказчик, раунд 2): «Склад Люберцы» ведёт та же складская программа
+DEFAULT_WAREHOUSES = "Основной=379010,Люберцы=146108"
+
+
+def parse_warehouses(raw: str) -> dict[str, int]:
+    """«Основной=379010,Люберцы=146108» -> {"Основной": 379010, "Люберцы": 146108}."""
+    result: dict[str, int] = {}
+    for part in raw.split(","):
+        name, sep, wid = part.partition("=")
+        name, wid = name.strip(), wid.strip()
+        if not sep or not name or not wid.isdigit():
+            raise ConfigError(f"WB_WAREHOUSES: ожидается «название=id», получено {part!r}")
+        if name in result or int(wid) in result.values():
+            raise ConfigError(f"WB_WAREHOUSES: склад {part!r} указан дважды")
+        result[name] = int(wid)
+    return result
+
+
 @dataclass(frozen=True)
 class Settings:
     wb_token: str
     content_url: str
     marketplace_url: str
     common_url: str
-    warehouse_id: int | None
+    warehouses: dict[str, int]  # название склада в выгрузке -> id склада WB
     stocks_file: str
     interval_sec: float
     batch_size: int
@@ -36,7 +54,7 @@ class Settings:
         token = os.getenv("WB_TOKEN", "").strip()
         if not token:
             raise ConfigError("WB_TOKEN не задан (см. .env.example)")
-        wid = os.getenv("WB_WAREHOUSE_ID", "").strip()
+        warehouses = parse_warehouses(os.getenv("WB_WAREHOUSES", DEFAULT_WAREHOUSES))
         batch = int(os.getenv("BATCH_SIZE", "1000"))
         if not 1 <= batch <= 1000:
             raise ConfigError("BATCH_SIZE должен быть от 1 до 1000")
@@ -45,7 +63,7 @@ class Settings:
             content_url=os.getenv("WB_CONTENT_URL", "https://content-api.essentq.ru").rstrip("/"),
             marketplace_url=os.getenv("WB_MARKETPLACE_URL", "https://marketplace-api.essentq.ru").rstrip("/"),
             common_url=os.getenv("WB_COMMON_URL", "https://common-api.essentq.ru").rstrip("/"),
-            warehouse_id=int(wid) if wid else None,
+            warehouses=warehouses,
             stocks_file=os.getenv("STOCKS_FILE", "exchange/stocks.csv"),
             interval_sec=float(os.getenv("INTERVAL_SEC", "60")),
             batch_size=batch,

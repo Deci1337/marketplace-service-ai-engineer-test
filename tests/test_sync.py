@@ -94,7 +94,7 @@ def test_all_rows_bad_touches_nothing(settings):
 def test_real_export_sent_in_batches(make_settings):
     s = make_settings(stocks_file=str(SAMPLE))
     from stocksync.csv_parser import decode, parse_stocks
-    barcodes = sorted(parse_stocks(decode(SAMPLE.read_bytes())).stocks)
+    barcodes = sorted(parse_stocks(decode(SAMPLE.read_bytes())).stocks["Основной"])
     c = FakeClient({b: i for i, b in enumerate(barcodes)})
     r = make(s, c).run_once()
     assert r.status == "partial"  # битые строки в файле есть
@@ -133,13 +133,12 @@ def test_unknown_barcode_reported_others_sent(settings):
     assert r.not_found == 1 and r.problems[0].kind == "not_found" and r.problems[0].barcode == "999"
 
 
-def test_several_warehouses_require_setting(settings, make_settings):
-    write(settings, "баркод;остаток\n111;1\n")
-    c = FakeClient({"111": 1}, warehouses=[{"id": 1}, {"id": 2}])
-    r = make(settings, c).run_once()
-    assert r.status == "error" and "WB_WAREHOUSE_ID" in r.message and c.puts == []
-    r = make(make_settings(warehouse_id=2), c).run_once()
-    assert r.status == "ok" and c.puts[0][0] == 2
+def test_configured_warehouse_missing_on_wb_touches_nothing(make_settings):
+    s = make_settings(warehouses={"Основной": 7, "Люберцы": 8})
+    write(s, "баркод;остаток\n111;1\n")
+    c = FakeClient({"111": 1}, warehouses=[{"id": 7}, {"id": 2}])
+    r = make(s, c).run_once()
+    assert r.status == "error" and "WB_WAREHOUSES" in r.message and c.puts == []
 
 
 def test_mapping_cached_until_ttl(settings):
@@ -275,3 +274,87 @@ def test_file_being_written_is_not_read(make_settings, monkeypatch):
     r = Syncer(s, c, Store(s.db_path), now=Clock(), sleep=sleeps.append).run_once()
     assert r.status == "error" and "пишется" in r.message and c.puts == []
     assert len(sleeps) == 3
+
+
+SAMPLE_V2 = Path(__file__).parent / "stocks_sample_v2.csv"
+TWO = {"Основной": 7, "Люберцы": 8}
+BOTH = [{"id": 7}, {"id": 8}]
+
+
+def two_wh(make_settings, **kw):
+    return make_settings(warehouses=TWO, **kw)
+
+
+def v2(*rows):
+    return "\n".join(["баркод;склад;остаток", *rows]) + "\n"
+
+
+def test_two_warehouses_each_gets_its_stock(make_settings):
+    s = two_wh(make_settings)
+    write(s, v2("111;Основной;5", "111;Люберцы;7", "222;Люберцы;1"))
+    c = FakeClient({"111": 1, "222": 2}, warehouses=BOTH)
+    r = make(s, c).run_once()
+    assert c.puts == [(7, [(1, 5)]), (8, [(1, 7), (2, 1)])]
+    assert r.status == "ok" and r.updated == 3
+
+
+def test_orders_subtracted_per_warehouse(make_settings):
+    """Заказ с Люберец не уменьшает остаток Основного и наоборот."""
+    s = two_wh(make_settings)
+    write(s, v2("111;Основной;5", "111;Люберцы;5"))
+    c = FakeClient({"111": 1}, warehouses=BOTH)
+    c.orders = [order(1, 1, wid=8), order(2, 1, "confirm", wid=8), order(3, 1, wid=7), order(4, 1, wid=99)]
+    r = make(s, c).run_once()
+    assert c.puts == [(7, [(1, 4)]), (8, [(1, 3)])]
+    assert r.reserved == 3
+
+
+def test_orders_unavailable_touches_no_warehouse(make_settings):
+    s = two_wh(make_settings)
+    write(s, v2("111;Основной;5", "111;Люберцы;5"))
+    c = FakeClient({"111": 1}, warehouses=BOTH)
+    c.orders_error = WBError("HTTP 500", 500)
+    assert make(s, c).run_once().status == "error" and c.puts == []
+
+
+def test_unconfigured_warehouse_rows_are_bad_others_sent(settings):
+    """В настройках только Основной: строки Люберец не уходят никуда и видны на странице."""
+    write(settings, v2("111;Основной;5", "111;Люберцы;7"))
+    c = FakeClient({"111": 1})
+    r = make(settings, c).run_once()
+    assert c.puts == [(7, [(1, 5)])]
+    (p,) = r.problems
+    assert p.kind == "bad_row" and "неизвестный склад" in p.reason and r.status == "partial"
+
+
+def test_warehouse_absent_from_file_is_not_touched(make_settings):
+    s = two_wh(make_settings)
+    write(s, v2("111;Основной;5"))
+    c = FakeClient({"111": 1}, warehouses=BOTH)
+    make(s, c).run_once()
+    assert [wid for wid, _ in c.puts] == [7]
+
+
+def test_size_sum_is_per_warehouse(make_settings):
+    """Баркоды одного размера складываются внутри склада; плохая строка на одном складе не мешает другому."""
+    s = two_wh(make_settings)
+    write(s, v2("old;Основной;1", "new;Основной;2", "old;Люберцы;н/д", "new;Люберцы;4"))
+    c = FakeClient({"old": 9, "new": 9}, warehouses=BOTH)
+    r = make(s, c).run_once()
+    assert c.puts == [(7, [(9, 3)])]
+    (p,) = [p for p in r.problems if p.kind == "skipped"]
+    assert p.reason.startswith("[Люберцы]")
+
+
+def test_real_export_v2(make_settings):
+    s = two_wh(make_settings, stocks_file=str(SAMPLE_V2))
+    from stocksync.csv_parser import decode, parse_stocks
+    parsed = parse_stocks(decode(SAMPLE_V2.read_bytes()), set(TWO))
+    barcodes = sorted(set(parsed.stocks["Основной"]) | set(parsed.stocks["Люберцы"]))
+    c = FakeClient({b: i for i, b in enumerate(barcodes)}, warehouses=BOTH)
+    r = make(s, c).run_once()
+    sent = {}
+    for wid, items in c.puts:
+        sent[wid] = sent.get(wid, 0) + len(items)
+    assert sent == {7: len(parsed.stocks["Основной"]), 8: 601}
+    assert r.failed == 0 and r.rows_bad == 6

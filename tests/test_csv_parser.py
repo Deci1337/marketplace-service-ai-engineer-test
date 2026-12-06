@@ -4,7 +4,9 @@ import pytest
 
 from stocksync.csv_parser import FileFormatError, decode, parse_stocks
 
-SAMPLE = Path(__file__).parent / "stocks_sample.csv"
+SAMPLE = Path(__file__).parent / "stocks_sample.csv"  # старый формат, один склад
+SAMPLE_V2 = Path(__file__).parent / "stocks_sample_v2.csv"  # выгрузка с колонкой «склад»
+MAIN, LUB = "Основной", "Люберцы"
 
 
 def p(*rows: str):
@@ -14,7 +16,7 @@ def p(*rows: str):
 def test_last_line_without_newline_is_treated_as_truncated():
     """Склад пишет файл поверх: «...;152» мог быть прочитан как «...;1»."""
     r = parse_stocks("баркод;остаток\n111;5\n222;1")
-    assert r.stocks == {"111": 5}
+    assert r.stocks == {MAIN: {"111": 5}}
     assert [(b.line, b.reason) for b in r.bad_rows] == [(3, "нет перевода строки в конце файла — строка могла оборваться")]
 
 
@@ -29,21 +31,21 @@ def test_real_export():
     assert len(r.bad_rows) == 5
     # -3 и -1: ошибка учёта, товара нет — уходят как 0 и показываются отдельно
     assert [(z.line, z.barcode, z.value) for z in r.zeroed] == [(745, "2016451280692", "-3"), (1309, "2092366999706", "-1")]
-    assert r.stocks["2016451280692"] == 0 and r.stocks["2092366999706"] == 0
-    assert "2098694118888" not in r.stocks  # конфликт 164/124 не отправляем
-    assert r.stocks["2084660154165"] == 125  # одинаковый дубль схлопнут
+    assert r.stocks[MAIN]["2016451280692"] == 0 and r.stocks[MAIN]["2092366999706"] == 0
+    assert "2098694118888" not in r.stocks[MAIN]  # конфликт 164/124 не отправляем
+    assert r.stocks[MAIN]["2084660154165"] == 125  # одинаковый дубль схлопнут
     # 3038 строк - 3 битых - 2 конфликтных - 2 одинаковых повтора
-    assert len(r.stocks) == 3031
-    assert r.stocks["2070384698672"] == 152
+    assert len(r.stocks[MAIN]) == 3031
+    assert r.stocks[MAIN]["2070384698672"] == 152
 
 
 def test_bom_and_mixed_line_endings():
     r = parse_stocks(decode("﻿баркод;остаток\r\n111;1\n222;2\r\n".encode()))
-    assert r.stocks == {"111": 1, "222": 2}
+    assert r.stocks == {MAIN: {"111": 1, "222": 2}}
 
 
 def test_zero_is_valid():
-    assert p("111;0").stocks == {"111": 0}
+    assert p("111;0").stocks == {MAIN: {"111": 0}}
 
 
 @pytest.mark.parametrize(
@@ -62,7 +64,7 @@ def test_zero_is_valid():
 )
 def test_bad_rows(row, reason):
     r = p("999;1", row)
-    assert r.stocks == {"999": 1}
+    assert r.stocks == {MAIN: {"999": 1}}
     assert [(b.line, b.reason) for b in r.bad_rows] == [(3, reason)]
 
 
@@ -90,7 +92,7 @@ def test_non_utf8_rejected():
 
 def test_negative_sent_as_zero_and_listed():
     r = p("111;-5", "222;3")
-    assert r.stocks == {"111": 0, "222": 3} and r.bad_rows == []
+    assert r.stocks == {MAIN: {"111": 0, "222": 3}} and r.bad_rows == []
     assert [(z.line, z.value) for z in r.zeroed] == [(2, "-5")]
 
 
@@ -101,4 +103,54 @@ def test_negative_in_conflicting_duplicate_is_rejected_not_zeroed():
 
 def test_negative_equal_to_zero_duplicate_collapses():
     r = p("111;-1", "111;0")
-    assert r.stocks == {"111": 0} and r.bad_rows == []
+    assert r.stocks == {MAIN: {"111": 0}} and r.bad_rows == []
+
+
+def v2(*rows: str, warehouses=frozenset({MAIN, LUB})):
+    return parse_stocks("\n".join(["баркод;склад;остаток", *rows]) + "\n", set(warehouses))
+
+
+def test_real_export_with_warehouses():
+    r = parse_stocks(decode(SAMPLE_V2.read_bytes()), {MAIN, LUB})
+    assert r.data_rows == 3639
+    assert len(r.bad_rows) == 6  # н/д ×2, пусто, 12,5 и конфликт 164/124 (2 строки)
+    assert sum(1 for b in r.bad_rows if b.barcode == "2005787442478" and b.warehouse == LUB) == 1  # н/д на Люберцах
+    assert {b.barcode for b in r.bad_rows if "разными остатками" in b.reason} == {"2098694118888"}
+    assert sorted(z.value for z in r.zeroed) == ["-1", "-3"]
+    assert len(r.stocks[MAIN]) + len(r.stocks[LUB]) == 3639 - 6 - 2  # минус плохие и 2 одинаковых повтора
+    assert len(r.stocks[LUB]) == 601
+    # один баркод на двух складах — разные остатки, это не дубль
+    assert r.stocks[LUB]["2014629224769"] == 212 and r.stocks[MAIN]["2014629224769"] == 105
+
+
+def test_same_barcode_on_two_warehouses_is_not_a_duplicate():
+    r = v2(f"111;{MAIN};5", f"111;{LUB};7")
+    assert r.stocks == {MAIN: {"111": 5}, LUB: {"111": 7}} and r.bad_rows == []
+
+
+def test_conflict_is_per_warehouse():
+    r = v2(f"111;{LUB};1", f"111;{LUB};2", f"111;{MAIN};3")
+    assert r.stocks == {MAIN: {"111": 3}}
+    assert [(b.line, b.warehouse) for b in r.bad_rows] == [(2, LUB), (3, LUB)]
+
+
+@pytest.mark.parametrize("wh", ["Казань", "", "основной"])
+def test_unknown_warehouse_is_bad_row(wh):
+    r = v2(f"111;{wh};5", f"222;{MAIN};1")
+    assert r.stocks == {MAIN: {"222": 1}}
+    (b,) = r.bad_rows
+    assert b.line == 2 and "неизвестный склад" in b.reason
+
+
+def test_warehouse_name_trimmed():
+    assert v2(f"111; {LUB} ;5").stocks == {LUB: {"111": 5}}
+
+
+def test_v2_wrong_column_count():
+    (b,) = v2(f"111;{MAIN};5;1", f"222;{MAIN};1").bad_rows
+    assert b.reason == "ожидается 3 колонки"
+
+
+def test_negative_keeps_warehouse():
+    r = v2(f"111;{LUB};-2")
+    assert r.stocks == {LUB: {"111": 0}} and [(z.warehouse, z.value) for z in r.zeroed] == [(LUB, "-2")]

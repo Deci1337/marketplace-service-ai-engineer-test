@@ -12,7 +12,7 @@ def settings(tmp_path):
         content_url="https://content.test",
         marketplace_url="https://mp.test",
         common_url="https://common.test",
-        warehouse_id=None,
+        warehouses={"Основной": 7},
         stocks_file=str(tmp_path / "stocks.csv"),
         interval_sec=60,
         batch_size=1000,
