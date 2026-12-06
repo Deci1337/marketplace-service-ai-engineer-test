@@ -1,3 +1,5 @@
+import pytest
+
 from stocksync import storage
 from stocksync.storage import MIGRATIONS, Problem, RunReport, Store
 
@@ -36,5 +38,17 @@ def test_existing_v1_database_is_migrated(tmp_path):
     conn.commit()
     conn.close()
     s = Store(path)
-    assert s.migrate() == 2
+    assert s.migrate() == len(MIGRATIONS)
     assert s.last_runs()[0]["reserved"] == 0  # старые проходы сохранились, новая колонка со значением по умолчанию
+
+
+def test_marking_code_and_order_are_unique(tmp_path):
+    import sqlite3
+    s = Store(str(tmp_path / "db.sqlite"))
+    s.marking_reserve("C1", 1, "t")
+    with pytest.raises(sqlite3.IntegrityError):
+        s.marking_reserve("C1", 2, "t")  # код уже прикреплён к другому заданию
+    with pytest.raises(sqlite3.IntegrityError):
+        s.marking_reserve("C2", 1, "t")  # у задания уже есть код
+    s.marking_update(1, "in_supply", "t2", supply_id="WB-1")
+    assert [(m["code"], m["status"], m["supply_id"]) for m in s.marking()] == [("C1", "in_supply", "WB-1")]

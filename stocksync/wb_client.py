@@ -115,6 +115,29 @@ class WBClient:
             return PutResult(False, None, f"сетевая ошибка: {e!r}")
         return PutResult(r.is_success, r.status_code, r.text)
 
+    def barcodes_of_articles(self, articles: set[str]) -> set[str]:
+        """Все баркоды карточек с данными артикулами продавца (vendorCode). Обход в обоих порядках — см. выше."""
+        cards = {**self._scan_cards(ascending=False), **self._scan_cards(ascending=True)}
+        return {str(sku) for c in cards.values() if c.get("vendorCode") in articles
+                for size in c.get("sizes") or [] for sku in size.get("skus") or []}
+
+    def create_supply(self, name: str) -> str:
+        return str(self._json("POST", f"{self.s.marketplace_url}/api/v3/supplies", {"name": name})["id"])
+
+    def attach_sgtin(self, order_id: int, code: str) -> PutResult:
+        """Код маркировки Честного знака к сборочному заданию. Успех — 204."""
+        return self._put_result("PUT", f"{self.s.marketplace_url}/api/v3/orders/{order_id}/meta/sgtin", {"sgtins": [code]})
+
+    def add_to_supply(self, supply_id: str, order_id: int) -> PutResult:
+        return self._put_result("PATCH", f"{self.s.marketplace_url}/api/v3/supplies/{supply_id}/orders/{order_id}", None)
+
+    def _put_result(self, method: str, url: str, body: dict | None) -> PutResult:
+        try:
+            r = self._request(method, url, body)
+        except httpx.TransportError as e:
+            return PutResult(False, None, f"сетевая ошибка: {e!r}")
+        return PutResult(r.is_success, r.status_code, r.text)
+
     # --- внутреннее ---
 
     def _json(self, method: str, url: str, body: dict | None = None):

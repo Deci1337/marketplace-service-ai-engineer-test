@@ -35,6 +35,18 @@ MIGRATIONS = [
     """,
     # 2: штук, вычтенных из-за собранных, но не отгруженных заказов
     "ALTER TABLE runs ADD COLUMN reserved INTEGER NOT NULL DEFAULT 0",
+    # 3: коды маркировки Честного знака. Код и задание уникальны: один код — одно задание, навсегда.
+    # Строка пишется ДО запроса к WB, поэтому перезапуск не прикрепит код второй раз.
+    """
+    CREATE TABLE marking (
+        code TEXT PRIMARY KEY,
+        order_id INTEGER NOT NULL UNIQUE,
+        status TEXT NOT NULL,          -- attaching | attached | in_supply | failed
+        supply_id TEXT,
+        error TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+    )
+    """,
 ]
 
 
@@ -115,3 +127,18 @@ class Store:
     def count_runs_since(self, iso_ts: str) -> int:
         with closing(self._connect()) as conn:
             return conn.execute("SELECT COUNT(*) FROM runs WHERE finished_at >= ?", (iso_ts,)).fetchone()[0]
+
+    def marking(self) -> list[dict]:
+        with closing(self._connect()) as conn:
+            return [dict(r) for r in conn.execute("SELECT * FROM marking ORDER BY order_id").fetchall()]
+
+    def marking_reserve(self, code: str, order_id: int, now: str) -> None:
+        """Занять код за заданием. sqlite3.IntegrityError, если код или задание уже заняты."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("INSERT INTO marking (code, order_id, status, updated_at) VALUES (?, ?, 'attaching', ?)",
+                         (code, order_id, now))
+
+    def marking_update(self, order_id: int, status: str, now: str, supply_id: str | None = None, error: str = "") -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("UPDATE marking SET status = ?, supply_id = COALESCE(?, supply_id), error = ?, updated_at = ? "
+                         "WHERE order_id = ?", (status, supply_id, error, now, order_id))
