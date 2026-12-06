@@ -33,6 +33,8 @@ MIGRATIONS = [
     );
     CREATE INDEX problems_run ON problems(run_id);
     """,
+    # 2: штук, вычтенных из-за собранных, но не отгруженных заказов
+    "ALTER TABLE runs ADD COLUMN reserved INTEGER NOT NULL DEFAULT 0",
 ]
 
 
@@ -58,6 +60,7 @@ class RunReport:
     updated: int = 0
     failed: int = 0
     not_found: int = 0
+    reserved: int = 0
     problems: list[Problem] = field(default_factory=list)
 
 

@@ -119,3 +119,19 @@ def test_read_error_raises(settings):
     with pytest.raises(WBError) as e:
         c.list_warehouses()
     assert e.value.status == 401
+
+
+def test_list_orders_pages_by_next_cursor(settings, monkeypatch):
+    from stocksync import wb_client
+    monkeypatch.setattr(wb_client, "ORDERS_PAGE", 2)
+    urls = []
+
+    def h(req):
+        urls.append(req.url.params["next"])
+        if req.url.params["next"] == "0":
+            return httpx.Response(200, json={"orders": [{"id": 1}, {"id": 2}], "next": 2})
+        return httpx.Response(200, json={"orders": [{"id": 3}], "next": 3})
+
+    c, _ = client_with(settings, h)
+    assert [o["id"] for o in c.list_orders(0, 10)] == [1, 2, 3]
+    assert urls == ["0", "2"]

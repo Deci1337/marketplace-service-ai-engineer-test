@@ -14,6 +14,12 @@ log = logging.getLogger("stocksync.sync")
 # Ответы WB на пачку, при которых виноват конкретный товар: делим пачку пополам, пока не найдём его.
 PER_ITEM_FALLBACK_STATUSES = {400, 409, 422}
 BODY_IN_REASON = 500
+# Сборочное задание новое или на сборке: товар ещё на полке и в выгрузке, но уже продан на WB.
+ON_SHELF_STATUSES = {"new", "confirm"}
+CANCELED_WB_STATUSES = {"canceled", "canceled_by_client", "declined_by_client", "defect"}
+ORDERS_LOOKBACK_SEC = 30 * 24 * 3600  # максимальный период метода /api/v3/orders
+# Проблемы, которые показываем, но статус от них не желтеет
+INFO_KINDS = {"not_found"}
 
 
 def utcnow() -> datetime:
@@ -43,9 +49,9 @@ class Syncer:
         report.finished_at = self.now().isoformat()
         self.store.save_run(report)
         level = logging.INFO if report.status in ("ok", "partial") else logging.ERROR
-        log.log(level, "проход: status=%s строк=%d плохих=%d отправлено=%d обновлено=%d не прошло=%d не найдено=%d %s",
-                report.status, report.rows_total, report.rows_bad, report.sent, report.updated,
-                report.failed, report.not_found, report.message)
+        log.log(level, "проход: status=%s строк=%d плохих=%d отправлено=%d обновлено=%d не прошло=%d не найдено=%d "
+                "вычтено_заказов=%d %s", report.status, report.rows_total, report.rows_bad, report.sent,
+                report.updated, report.failed, report.not_found, report.reserved, report.message)
         return report
 
     def _run(self, report: RunReport) -> None:
@@ -72,11 +78,45 @@ class Syncer:
 
         warehouse_id = self._warehouse()
         items = self._items_by_size(parsed.stocks, {b.barcode for b in parsed.bad_rows}, report)
+        items = self._minus_reserved(warehouse_id, items, report)
         for i in range(0, len(items), self.s.batch_size):
             self._send_batch(warehouse_id, items[i:i + self.s.batch_size], report)
         # ~20 баркодов, которых нет на WB, — норма (заказчик): показываем, но статус не портим
-        serious = [p for p in report.problems if p.kind != "not_found"]
+        serious = [p for p in report.problems if p.kind not in INFO_KINDS]
         report.status = "ok" if not serious and report.not_found <= self.s.not_found_warn else "partial"
+
+    def _minus_reserved(self, warehouse_id: int, items: list[tuple[str, int, int]],
+                        report: RunReport) -> list[tuple[str, int, int]]:
+        """Собранный, но не отгруженный заказ лежит на полке и есть в выгрузке, а на WB он уже
+        продан. Без вычитания мы вернули бы его в продажу и продали второй раз (заказчик).
+        Заказы читаем прямо перед отправкой, чтобы окно гонки с новым заказом было минимальным.
+        Не удалось получить заказы — WBError, проход не отправляет ничего: лучше не обновить, чем перепродать."""
+        reserved = self._reserved_by_size(warehouse_id)
+        result = []
+        for label, chrt_id, amount in items:
+            r = reserved.get(chrt_id, 0)
+            if r:
+                report.reserved += min(r, amount)
+                if r > amount:
+                    report.problems.append(Problem(
+                        "over_reserved", label, str(amount),
+                        f"несобранных/неотгруженных заказов {r} больше остатка в файле — на WB отправлен 0"))
+            result.append((label, chrt_id, max(0, amount - r)))
+        return result
+
+    def _reserved_by_size(self, warehouse_id: int) -> dict[int, int]:
+        now = int(self.now().timestamp())
+        orders = [o for o in self.client.list_orders(now - ORDERS_LOOKBACK_SEC, now)
+                  if int(o.get("warehouseId", 0)) == warehouse_id]
+        statuses = self.client.order_statuses([int(o["id"]) for o in orders]) if orders else {}
+        reserved: dict[int, int] = {}
+        for o in orders:
+            st = statuses.get(int(o["id"]))
+            if st is None:
+                raise WBError(f"нет статуса заказа {o['id']} — не могу посчитать резерв")
+            if st.get("supplierStatus") in ON_SHELF_STATUSES and st.get("wbStatus") not in CANCELED_WB_STATUSES:
+                reserved[int(o["chrtId"])] = reserved.get(int(o["chrtId"]), 0) + 1
+        return reserved
 
     def _items_by_size(self, stocks: dict[str, int], bad_barcodes: set[str],
                        report: RunReport) -> list[tuple[str, int, int]]:
@@ -141,15 +181,23 @@ class Syncer:
         report.problems += [Problem("wb_rejected", b, str(a), reason) for b, _, a in items]
 
     def _read_stable(self, path: Path, attempts: int = 3) -> tuple[bytes, float]:
-        """Не читаем файл, который складская программа ещё дописывает."""
+        """Складская программа пишет файл поверх раз в несколько минут (заказчик), поэтому:
+        ждём, пока файл не простоит FILE_QUIET_SEC без изменений, и проверяем, что за время
+        чтения он не поменялся. Оборванную последнюю строку отбраковывает парсер."""
         for _ in range(attempts):
+            # mtime — время файловой системы, сравниваем с настоящими часами. Время из будущего
+            # (часы сетевой папки спешат) не ждём, иначе проход завис бы на часы.
+            age = time.time() - path.stat().st_mtime
+            if 0 <= age < self.s.file_quiet_sec:
+                self.sleep(self.s.file_quiet_sec - age)
+                continue
             before = path.stat()
             raw = path.read_bytes()
             after = path.stat()
             if (before.st_mtime, before.st_size) == (after.st_mtime, after.st_size) == (after.st_mtime, len(raw)):
                 return raw, after.st_mtime
             self.sleep(1)
-        raise OSError(f"файл {path} меняется во время чтения — пропускаю проход")
+        raise OSError(f"файл {path} сейчас пишется — пропускаю проход, повторю через минуту")
 
     def _warehouse(self) -> int:
         if self._warehouse_id is not None:

@@ -18,9 +18,19 @@ class FakeClient:
         self.batch_status = batch_status
         self.puts: list[tuple[int, list]] = []
         self.map_calls = 0
+        self.orders: list[dict] = []  # [{"id", "warehouseId", "chrtId", "supplierStatus", "wbStatus"}]
+        self.orders_error: Exception | None = None
 
     def list_warehouses(self):
         return self.warehouses
+
+    def list_orders(self, date_from, date_to):
+        if self.orders_error:
+            raise self.orders_error
+        return [{k: o[k] for k in ("id", "warehouseId", "chrtId")} for o in self.orders]
+
+    def order_statuses(self, ids):
+        return {o["id"]: o for o in self.orders if o["id"] in ids}
 
     def fetch_barcode_map(self):
         self.map_calls += 1
@@ -218,3 +228,50 @@ def test_negative_stock_sent_as_zero_and_shown(settings):
     assert r.status == "partial"  # жёлтый: заказчик хочет видеть эти позиции
     (z,) = [p for p in r.problems if p.kind == "zeroed"]
     assert z.barcode == "111" and z.value == "-3" and z.line == 2
+
+
+def order(oid, chrt, supplier="new", wb="waiting", wid=7):
+    return {"id": oid, "warehouseId": wid, "chrtId": chrt, "supplierStatus": supplier, "wbStatus": wb}
+
+
+def test_orders_on_shelf_are_subtracted(settings):
+    """Утром купили и собрали, товар на полке и в выгрузке — на WB он уже продан."""
+    write(settings, csv("111;5", "222;5", "333;5"))
+    c = FakeClient({"111": 1, "222": 2, "333": 3})
+    c.orders = [
+        order(1, 1, "new"), order(2, 1, "confirm"),          # 2 шт. размера 1 ещё на полке
+        order(3, 2, "complete", "sorted"),                    # отгружен — склад уже списал
+        order(4, 2, "new", "canceled_by_client"),             # отменён — товар свободен
+        order(5, 3, "new", wid=99),                           # другой склад
+    ]
+    r = make(settings, c).run_once()
+    assert sorted(c.puts[0][1]) == [(1, 3), (2, 5), (3, 5)]
+    assert r.reserved == 2 and r.status == "ok"
+
+
+def test_more_orders_than_stock_sends_zero_and_shows(settings):
+    write(settings, csv("111;1"))
+    c = FakeClient({"111": 1})
+    c.orders = [order(1, 1), order(2, 1)]
+    r = make(settings, c).run_once()
+    assert c.puts == [(7, [(1, 0)])]
+    assert r.status == "partial" and r.problems[0].kind == "over_reserved"
+
+
+def test_orders_unavailable_sends_nothing(settings):
+    """Без заказов не знаем, что уже продано: лучше не обновить, чем перепродать."""
+    write(settings, csv("111;5"))
+    c = FakeClient({"111": 1})
+    c.orders_error = WBError("HTTP 500", 500)
+    r = make(settings, c).run_once()
+    assert r.status == "error" and c.puts == []
+
+
+def test_file_being_written_is_not_read(make_settings, monkeypatch):
+    s = make_settings(file_quiet_sec=5)
+    write(s, csv("111;5"))  # только что изменён
+    sleeps = []
+    c = FakeClient({"111": 1})
+    r = Syncer(s, c, Store(s.db_path), now=Clock(), sleep=sleeps.append).run_once()
+    assert r.status == "error" and "пишется" in r.message and c.puts == []
+    assert len(sleeps) == 3

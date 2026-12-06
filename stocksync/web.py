@@ -15,6 +15,7 @@ MSK = timezone(timedelta(hours=3))
 RED_STATUSES = {"no_file": "Файла нет", "empty_file": "Файл пустой", "error": "Ошибка прохода"}
 KIND_TITLES = {
     "wb_rejected": "Не приняты WB",
+    "over_reserved": "Заказов на полке больше, чем в файле — отправлен 0, проверьте учёт",
     "zeroed": "Отрицательный остаток в файле — на WB отправлен 0, проверьте учёт",
     "skipped": "Размер пропущен (несколько баркодов на размер)",
     "not_found": "Нет на WB (пропущены)",
@@ -96,6 +97,7 @@ def render(h: Health, runs: list[dict], problems: list[dict]) -> str:
         ("Файл склада изменён", file_age),
         ("Строк в файле / плохих", f"{last.get('rows_total', 0)} / {last.get('rows_bad', 0)}"),
         ("Отправлено / обновлено на WB", f"{last.get('sent', 0)} / {last.get('updated', 0)}"),
+        ("Вычтено: собраны, но не отгружены", f"{last.get('reserved', 0)} шт."),
         ("Не принято WB", last.get("failed", 0)),
         ("Не найдено на WB", last.get("not_found", 0)),
     ]

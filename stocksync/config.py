@@ -24,6 +24,7 @@ class Settings:
     stale_run_sec: float
     stale_file_sec: float
     not_found_warn: int
+    file_quiet_sec: float
     db_path: str
     log_dir: str
     host: str
@@ -48,12 +49,13 @@ class Settings:
             stocks_file=os.getenv("STOCKS_FILE", "exchange/stocks.csv"),
             interval_sec=float(os.getenv("INTERVAL_SEC", "60")),
             batch_size=batch,
-            request_interval_sec=float(os.getenv("REQUEST_INTERVAL_SEC", "0.2")),
+            request_interval_sec=float(os.getenv("REQUEST_INTERVAL_SEC", "0.6")),
             max_attempts=int(os.getenv("MAX_ATTEMPTS", "5")),
             mapping_ttl_sec=float(os.getenv("MAPPING_TTL_SEC", "600")),
             stale_run_sec=float(os.getenv("STALE_RUN_SEC", "180")),
             stale_file_sec=float(os.getenv("STALE_FILE_SEC", "600")),
             not_found_warn=int(os.getenv("NOT_FOUND_WARN", "50")),
+            file_quiet_sec=float(os.getenv("FILE_QUIET_SEC", "5")),
             db_path=os.getenv("DB_PATH", "data/stocksync.db"),
             log_dir=os.getenv("LOG_DIR", "logs"),
             host=os.getenv("HOST", "0.0.0.0"),

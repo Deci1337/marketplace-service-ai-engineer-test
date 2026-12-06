@@ -14,6 +14,7 @@ log = logging.getLogger("stocksync.wb")
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 MAX_RETRY_WAIT_SEC = 60.0
 CARDS_PAGE = 100
+ORDERS_PAGE = 1000
 
 
 class WBError(Exception):
@@ -82,6 +83,28 @@ class WBClient:
             if not page or c.get("total", 0) < CARDS_PAGE:
                 return cards
             cursor = {"limit": CARDS_PAGE, "updatedAt": c["updatedAt"], "nmID": c["nmID"]}
+
+    def list_orders(self, date_from: int, date_to: int) -> list[dict]:
+        """Сборочные задания за период (unix-время), постранично курсором next."""
+        orders: list[dict] = []
+        cursor = 0
+        while True:
+            url = (f"{self.s.marketplace_url}/api/v3/orders"
+                   f"?limit={ORDERS_PAGE}&next={cursor}&dateFrom={date_from}&dateTo={date_to}")
+            data = self._json("GET", url)
+            page = data.get("orders") or []
+            orders += page
+            if len(page) < ORDERS_PAGE:
+                return orders
+            cursor = data["next"]
+
+    def order_statuses(self, ids: list[int]) -> dict[int, dict]:
+        """id -> {supplierStatus, wbStatus}; WB принимает до 1000 id за запрос."""
+        result: dict[int, dict] = {}
+        for i in range(0, len(ids), ORDERS_PAGE):
+            data = self._json("POST", f"{self.s.marketplace_url}/api/v3/orders/status", {"orders": ids[i:i + ORDERS_PAGE]})
+            result.update((int(o["id"]), o) for o in data.get("orders") or [])
+        return result
 
     def put_stocks(self, warehouse_id: int, items: list[tuple[int, int]]) -> PutResult:
         """items: [(chrtId, amount)]. Успех — 204."""

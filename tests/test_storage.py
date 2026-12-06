@@ -25,3 +25,16 @@ def test_old_runs_pruned_with_problems(tmp_path, monkeypatch):
     ids = [s.save_run(RunReport(started_at="t", finished_at="t", problems=[Problem("bad_row")])) for _ in range(4)]
     assert [r["id"] for r in s.last_runs()] == ids[:1:-1]
     assert s.problems(ids[0]) == []
+
+
+def test_existing_v1_database_is_migrated(tmp_path):
+    import sqlite3
+    path = str(tmp_path / "old.db")
+    conn = sqlite3.connect(path)
+    conn.executescript(MIGRATIONS[0] + "; PRAGMA user_version = 1;")
+    conn.execute("INSERT INTO runs (started_at, finished_at, status) VALUES ('t', 't', 'ok')")
+    conn.commit()
+    conn.close()
+    s = Store(path)
+    assert s.migrate() == 2
+    assert s.last_runs()[0]["reserved"] == 0  # старые проходы сохранились, новая колонка со значением по умолчанию
