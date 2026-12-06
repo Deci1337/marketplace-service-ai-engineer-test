@@ -162,3 +162,14 @@ def test_sgtin_body_keeps_gs_separator(settings):
     code = "010208396069250621MNVU1uy4583V1\x1d93g333"
     assert c.attach_sgtin(5, code).ok
     assert seen == {"url": "https://mp.test/api/v3/orders/5/meta/sgtin", "body": {"sgtins": [code]}}
+
+
+def test_create_supply_retries_429(settings):
+    calls = []
+
+    def h(req):
+        calls.append(req.method)
+        return httpx.Response(429) if len(calls) == 1 else httpx.Response(200, json={"id": "WB-GI-7"})
+
+    c, _ = client_with(settings, h)
+    assert c.create_supply("маркировка") == "WB-GI-7" and calls == ["POST", "POST"]
