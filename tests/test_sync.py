@@ -94,13 +94,13 @@ def test_real_export_sent_in_batches(make_settings):
     assert r.rows_total == 3038 and r.rows_bad == 7
 
 
-def test_rejected_batch_resent_per_item_and_bad_item_reported(make_settings, settings):
+def test_rejected_batch_split_until_bad_item_found(make_settings, settings):
     s = make_settings(batch_size=3)
     write(s, "баркод;остаток\n111;1\n222;2\n333;3\n444;4\n")
     c = FakeClient({"111": 1, "222": 2, "333": 3, "444": 4}, reject_chrt={2})
     r = make(s, c).run_once()
-    # пачка [1,2,3] отклонена -> по одному: 1 ok, 2 fail, 3 ok; пачка [4] ok
-    assert [[ch for ch, _ in items] for _, items in c.puts] == [[1, 2, 3], [1], [2], [3], [4]]
+    # пачка [1,2,3] отклонена -> [1] ok, [2,3] отклонена -> [2] fail, [3] ok; пачка [4] ok
+    assert [[ch for ch, _ in items] for _, items in c.puts] == [[1, 2, 3], [1], [2, 3], [2], [3], [4]]
     assert r.updated == 3 and r.failed == 1 and r.status == "partial"
     (p,) = [p for p in r.problems if p.kind == "wb_rejected"]
     assert p.barcode == "222" and p.value == "2" and "HTTP 409" in p.reason
@@ -196,3 +196,14 @@ def test_few_unknown_barcodes_keep_status_ok(make_settings):
     write(s, csv("111;1", "998;1", "999;1"))
     assert make(s, FakeClient({"111": 1})).run_once().status == "partial"
 
+
+
+def test_split_finds_one_bad_item_in_1000_with_few_requests(make_settings):
+    rows = [f"{i};1" for i in range(1000)]
+    s = make_settings()
+    write(s, csv(*rows))
+    c = FakeClient({str(i): i for i in range(1000)}, reject_chrt={737})
+    r = make(s, c).run_once()
+    assert r.updated == 999 and r.failed == 1
+    assert [p.barcode for p in r.problems if p.kind == "wb_rejected"] == ["737"]
+    assert len(c.puts) <= 21  # 1 + 2·log2(1000), а не 1001

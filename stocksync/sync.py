@@ -11,7 +11,7 @@ from .wb_client import WBClient, WBError
 
 log = logging.getLogger("stocksync.sync")
 
-# Ответы WB на пачку, при которых виноват конкретный товар: переотправляем по одному.
+# Ответы WB на пачку, при которых виноват конкретный товар: делим пачку пополам, пока не найдём его.
 PER_ITEM_FALLBACK_STATUSES = {400, 409, 422}
 BODY_IN_REASON = 500
 
@@ -117,20 +117,21 @@ class Syncer:
 
     def _send_batch(self, warehouse_id: int, batch: list[tuple[str, int, int]], report: RunReport) -> None:
         report.sent += len(batch)
+        self._put_or_split(warehouse_id, batch, report)
+
+    def _put_or_split(self, warehouse_id: int, batch: list[tuple[str, int, int]], report: RunReport) -> None:
+        """Отклонённую из-за товара пачку делим пополам до одного товара: плохой товар находится
+        за ~2·log2(1000) ≈ 20 запросов вместо 1000 — при лимите WB это секунды, а не минуты."""
         r = self.client.put_stocks(warehouse_id, [(c, a) for _, c, a in batch])
         if r.ok:
             report.updated += len(batch)
-            return
-        if r.status in PER_ITEM_FALLBACK_STATUSES and len(batch) > 1:
-            log.warning("пачка из %d товаров отклонена (HTTP %s) — отправляю по одному", len(batch), r.status)
-            for item in batch:
-                one = self.client.put_stocks(warehouse_id, [(item[1], item[2])])
-                if one.ok:
-                    report.updated += 1
-                else:
-                    self._fail(report, [item], one.status, one.body)
-            return
-        self._fail(report, batch, r.status, r.body)
+        elif r.status in PER_ITEM_FALLBACK_STATUSES and len(batch) > 1:
+            log.warning("пачка из %d товаров отклонена (HTTP %s) — делю пополам", len(batch), r.status)
+            mid = len(batch) // 2
+            self._put_or_split(warehouse_id, batch[:mid], report)
+            self._put_or_split(warehouse_id, batch[mid:], report)
+        else:
+            self._fail(report, batch, r.status, r.body)
 
     @staticmethod
     def _fail(report: RunReport, items, status: int | None, body: str) -> None:
