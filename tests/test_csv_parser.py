@@ -8,7 +8,14 @@ SAMPLE = Path(__file__).parent / "stocks_sample.csv"
 
 
 def p(*rows: str):
-    return parse_stocks("\n".join(["баркод;остаток", *rows]))
+    return parse_stocks("\n".join(["баркод;остаток", *rows]) + "\n")
+
+
+def test_last_line_without_newline_is_treated_as_truncated():
+    """Склад пишет файл поверх: «...;152» мог быть прочитан как «...;1»."""
+    r = parse_stocks("баркод;остаток\n111;5\n222;1")
+    assert r.stocks == {"111": 5}
+    assert [(b.line, b.reason) for b in r.bad_rows] == [(3, "нет перевода строки в конце файла — строка могла оборваться")]
 
 
 def test_real_export():

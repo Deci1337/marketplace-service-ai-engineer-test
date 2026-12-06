@@ -43,6 +43,10 @@ def parse_stocks(text: str) -> ParseResult:
     if header != HEADER:
         raise FileFormatError(f"неожиданный заголовок: {lines[0]!r}, ожидается 'баркод;остаток'")
 
+    # Файл пишется поверх: если в конце нет перевода строки, последняя строка могла оборваться
+    # («152» -> «1»). Такую строку не отправляем.
+    truncated_line = len(lines) if not text.endswith(("\n", "\r")) else None
+
     result = ParseResult()
     seen: dict[str, tuple[int, int]] = {}  # баркод -> (остаток, строка)
     conflicts: dict[str, list[tuple[int, str]]] = {}
@@ -56,7 +60,7 @@ def parse_stocks(text: str) -> ParseResult:
             result.bad_rows.append(BadRow(line_no, parts[0].strip(), line, "ожидается 2 колонки"))
             continue
         barcode, value = parts[0].strip(), parts[1].strip()
-        reason = _validate(barcode, value)
+        reason = "нет перевода строки в конце файла — строка могла оборваться" if line_no == truncated_line else _validate(barcode, value)
         if reason:
             result.bad_rows.append(BadRow(line_no, barcode, value, reason))
             continue
