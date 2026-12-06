@@ -1,0 +1,149 @@
+"""Один проход: файл -> проверка -> баркод->chrtId -> отправка пачками -> отчёт."""
+import logging
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .config import Settings
+from .csv_parser import FileFormatError, decode, parse_stocks
+from .storage import Problem, RunReport, Store
+from .wb_client import WBClient, WBError
+
+log = logging.getLogger("stocksync.sync")
+
+# Ответы WB на пачку, при которых виноват конкретный товар: переотправляем по одному.
+PER_ITEM_FALLBACK_STATUSES = {400, 409, 422}
+BODY_IN_REASON = 500
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Syncer:
+    def __init__(self, settings: Settings, client: WBClient, store: Store, now=utcnow, sleep=time.sleep):
+        self.s = settings
+        self.client = client
+        self.store = store
+        self.now = now
+        self.sleep = sleep
+        self._warehouse_id: int | None = None
+        self._barcode_map: dict[str, int] | None = None
+        self._map_fetched_at: datetime | None = None
+
+    def run_once(self) -> RunReport:
+        report = RunReport(started_at=self.now().isoformat())
+        try:
+            self._run(report)
+        except (WBError, FileFormatError, OSError) as e:
+            report.status, report.message = "error", str(e)
+        except Exception as e:  # проход не должен ронять цикл; причина — в логе и на странице
+            log.exception("непредвиденная ошибка прохода")
+            report.status, report.message = "error", f"непредвиденная ошибка: {e!r}"
+        report.finished_at = self.now().isoformat()
+        self.store.save_run(report)
+        level = logging.INFO if report.status in ("ok", "partial") else logging.ERROR
+        log.log(level, "проход: status=%s строк=%d плохих=%d отправлено=%d обновлено=%d не прошло=%d не найдено=%d %s",
+                report.status, report.rows_total, report.rows_bad, report.sent, report.updated,
+                report.failed, report.not_found, report.message)
+        return report
+
+    def _run(self, report: RunReport) -> None:
+        path = Path(self.s.stocks_file)
+        if not path.is_file():
+            report.status = "no_file"
+            report.message = f"файл {path} не найден — на WB ничего не отправлено"
+            return
+        raw, mtime = self._read_stable(path)
+        report.file_mtime = datetime.fromtimestamp(mtime, timezone.utc).isoformat()
+        parsed = parse_stocks(decode(raw))
+        report.rows_total = parsed.data_rows
+        if parsed.data_rows == 0:
+            report.status = "empty_file"
+            report.message = f"файл {path} пустой — на WB ничего не отправлено"
+            return
+        report.rows_bad = len(parsed.bad_rows)
+        report.problems += [Problem("bad_row", b.barcode, b.value, b.reason, b.line) for b in parsed.bad_rows]
+        if not parsed.stocks:
+            report.status = "error"
+            report.message = "в файле нет ни одной корректной строки — на WB ничего не отправлено"
+            return
+
+        warehouse_id = self._warehouse()
+        mapping = self._mapping()
+        items: list[tuple[str, int, int]] = []  # (баркод, chrtId, остаток)
+        for barcode, amount in sorted(parsed.stocks.items()):
+            chrt_id = mapping.get(barcode)
+            if chrt_id is None:
+                report.not_found += 1
+                report.problems.append(Problem("not_found", barcode, str(amount), "баркод не найден в карточках WB"))
+            else:
+                items.append((barcode, chrt_id, amount))
+
+        for i in range(0, len(items), self.s.batch_size):
+            self._send_batch(warehouse_id, items[i:i + self.s.batch_size], report)
+        report.status = "ok" if not report.problems else "partial"
+
+    def _send_batch(self, warehouse_id: int, batch: list[tuple[str, int, int]], report: RunReport) -> None:
+        report.sent += len(batch)
+        r = self.client.put_stocks(warehouse_id, [(c, a) for _, c, a in batch])
+        if r.ok:
+            report.updated += len(batch)
+            return
+        if r.status in PER_ITEM_FALLBACK_STATUSES and len(batch) > 1:
+            log.warning("пачка из %d товаров отклонена (HTTP %s) — отправляю по одному", len(batch), r.status)
+            for item in batch:
+                one = self.client.put_stocks(warehouse_id, [(item[1], item[2])])
+                if one.ok:
+                    report.updated += 1
+                else:
+                    self._fail(report, [item], one.status, one.body)
+            return
+        self._fail(report, batch, r.status, r.body)
+
+    @staticmethod
+    def _fail(report: RunReport, items, status: int | None, body: str) -> None:
+        reason = f"HTTP {status}: {body[:BODY_IN_REASON]}" if status else body[:BODY_IN_REASON]
+        report.failed += len(items)
+        report.problems += [Problem("wb_rejected", b, str(a), reason) for b, _, a in items]
+
+    def _read_stable(self, path: Path, attempts: int = 3) -> tuple[bytes, float]:
+        """Не читаем файл, который складская программа ещё дописывает."""
+        for _ in range(attempts):
+            before = path.stat()
+            raw = path.read_bytes()
+            after = path.stat()
+            if (before.st_mtime, before.st_size) == (after.st_mtime, after.st_size) == (after.st_mtime, len(raw)):
+                return raw, after.st_mtime
+            self.sleep(1)
+        raise OSError(f"файл {path} меняется во время чтения — пропускаю проход")
+
+    def _warehouse(self) -> int:
+        if self._warehouse_id is not None:
+            return self._warehouse_id
+        warehouses = self.client.list_warehouses()
+        ids = {int(w["id"]): w.get("name", "") for w in warehouses}
+        if self.s.warehouse_id is not None:
+            if self.s.warehouse_id not in ids:
+                raise WBError(f"склад WB_WAREHOUSE_ID={self.s.warehouse_id} не найден, есть: {ids}")
+            self._warehouse_id = self.s.warehouse_id
+        elif len(ids) == 1:
+            self._warehouse_id = next(iter(ids))
+        else:
+            raise WBError(f"у продавца {len(ids)} складов, укажите WB_WAREHOUSE_ID: {ids}")
+        return self._warehouse_id
+
+    def _mapping(self) -> dict[str, int]:
+        fresh = (self._map_fetched_at is not None
+                 and (self.now() - self._map_fetched_at).total_seconds() < self.s.mapping_ttl_sec)
+        if self._barcode_map is not None and fresh:
+            return self._barcode_map
+        try:
+            self._barcode_map = self.client.fetch_barcode_map()
+            self._map_fetched_at = self.now()
+            log.info("соответствие баркод->chrtId обновлено: %d баркодов", len(self._barcode_map))
+        except WBError:
+            if self._barcode_map is None:
+                raise
+            log.warning("не удалось обновить карточки WB, использую прошлое соответствие", exc_info=True)
+        return self._barcode_map

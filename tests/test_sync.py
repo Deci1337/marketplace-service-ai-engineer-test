@@ -1,0 +1,160 @@
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from stocksync.storage import Store
+from stocksync.sync import Syncer
+from stocksync.wb_client import PutResult, WBError
+
+SAMPLE = Path(__file__).parent / "stocks_sample.csv"
+
+
+class FakeClient:
+    def __init__(self, mapping, warehouses=({"id": 7, "name": "Склад"},), reject_chrt=(), batch_status=409):
+        self.mapping = mapping
+        self.warehouses = list(warehouses)
+        self.reject_chrt = set(reject_chrt)
+        self.batch_status = batch_status
+        self.puts: list[tuple[int, list]] = []
+        self.map_calls = 0
+
+    def list_warehouses(self):
+        return self.warehouses
+
+    def fetch_barcode_map(self):
+        self.map_calls += 1
+        if isinstance(self.mapping, Exception):
+            raise self.mapping
+        return dict(self.mapping)
+
+    def put_stocks(self, wid, items):
+        self.puts.append((wid, items))
+        bad = [c for c, _ in items if c in self.reject_chrt]
+        if not bad:
+            return PutResult(True, 204, "")
+        status = self.batch_status if len(items) > 1 else 409
+        return PutResult(False, status, f'{{"chrtId": {bad[0]}}}')
+
+
+class Clock:
+    def __init__(self):
+        self.t = datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+
+    def __call__(self):
+        return self.t
+
+
+def write(settings, text):
+    Path(settings.stocks_file).write_text(text, encoding="utf-8")
+
+
+def make(settings, client, clock=None):
+    return Syncer(settings, client, Store(settings.db_path), now=clock or Clock(), sleep=lambda s: None)
+
+
+def test_no_file_touches_nothing(settings):
+    c = FakeClient({})
+    r = make(settings, c).run_once()
+    assert r.status == "no_file" and c.puts == []
+
+
+@pytest.mark.parametrize("text", ["", "баркод;остаток\r\n", "баркод;остаток\n\n  \n"])
+def test_empty_file_touches_nothing(settings, text):
+    write(settings, text)
+    c = FakeClient({})
+    r = make(settings, c).run_once()
+    assert r.status == "empty_file" and c.puts == []
+
+
+def test_wrong_format_touches_nothing(settings):
+    write(settings, "sku,qty\n111,5\n")
+    c = FakeClient({"111": 1})
+    r = make(settings, c).run_once()
+    assert r.status == "error" and "заголовок" in r.message and c.puts == []
+
+
+def test_all_rows_bad_touches_nothing(settings):
+    write(settings, "баркод;остаток\n111;-1\n")
+    c = FakeClient({"111": 1})
+    r = make(settings, c).run_once()
+    assert r.status == "error" and c.puts == [] and r.rows_bad == 1
+
+
+def test_real_export_sent_in_batches(make_settings):
+    s = make_settings(stocks_file=str(SAMPLE))
+    from stocksync.csv_parser import decode, parse_stocks
+    barcodes = sorted(parse_stocks(decode(SAMPLE.read_bytes())).stocks)
+    c = FakeClient({b: i for i, b in enumerate(barcodes)})
+    r = make(s, c).run_once()
+    assert r.status == "partial"  # битые строки в файле есть
+    assert [len(items) for _, items in c.puts] == [1000, 1000, 1000, 29]
+    assert all(wid == 7 for wid, _ in c.puts)
+    assert r.updated == r.sent == 3029 and r.failed == 0
+    assert r.rows_total == 3038 and r.rows_bad == 7
+
+
+def test_rejected_batch_resent_per_item_and_bad_item_reported(make_settings, settings):
+    s = make_settings(batch_size=3)
+    write(s, "баркод;остаток\n111;1\n222;2\n333;3\n444;4\n")
+    c = FakeClient({"111": 1, "222": 2, "333": 3, "444": 4}, reject_chrt={2})
+    r = make(s, c).run_once()
+    # пачка [1,2,3] отклонена -> по одному: 1 ok, 2 fail, 3 ok; пачка [4] ok
+    assert [[ch for ch, _ in items] for _, items in c.puts] == [[1, 2, 3], [1], [2], [3], [4]]
+    assert r.updated == 3 and r.failed == 1 and r.status == "partial"
+    (p,) = [p for p in r.problems if p.kind == "wb_rejected"]
+    assert p.barcode == "222" and p.value == "2" and "HTTP 409" in p.reason
+
+
+def test_non_item_error_fails_batch_without_per_item_storm(make_settings):
+    s = make_settings(batch_size=10)
+    write(s, "баркод;остаток\n111;1\n222;2\n")
+    c = FakeClient({"111": 1, "222": 2}, reject_chrt={1}, batch_status=503)
+    r = make(s, c).run_once()
+    assert len(c.puts) == 1 and r.failed == 2 and r.updated == 0
+
+
+def test_unknown_barcode_reported_others_sent(settings):
+    write(settings, "баркод;остаток\n111;1\n999;9\n")
+    c = FakeClient({"111": 1})
+    r = make(settings, c).run_once()
+    assert c.puts == [(7, [(1, 1)])]
+    assert r.not_found == 1 and r.problems[0].kind == "not_found" and r.problems[0].barcode == "999"
+
+
+def test_several_warehouses_require_setting(settings, make_settings):
+    write(settings, "баркод;остаток\n111;1\n")
+    c = FakeClient({"111": 1}, warehouses=[{"id": 1}, {"id": 2}])
+    r = make(settings, c).run_once()
+    assert r.status == "error" and "WB_WAREHOUSE_ID" in r.message and c.puts == []
+    r = make(make_settings(warehouse_id=2), c).run_once()
+    assert r.status == "ok" and c.puts[0][0] == 2
+
+
+def test_mapping_cached_until_ttl(settings):
+    write(settings, "баркод;остаток\n111;1\n")
+    c, clock = FakeClient({"111": 1}), Clock()
+    syncer = make(settings, c, clock)
+    syncer.run_once()
+    clock.t += timedelta(seconds=60)
+    syncer.run_once()
+    assert c.map_calls == 1
+    clock.t += timedelta(seconds=600)
+    syncer.run_once()
+    assert c.map_calls == 2
+
+
+def test_mapping_failure_without_cache_is_error(settings):
+    write(settings, "баркод;остаток\n111;1\n")
+    c = FakeClient(WBError("HTTP 401", 401))
+    r = make(settings, c).run_once()
+    assert r.status == "error" and c.puts == []
+
+
+def test_run_is_persisted(settings):
+    write(settings, "баркод;остаток\n111;1\n111;2\n222;5\n")
+    store = Store(settings.db_path)
+    Syncer(settings, FakeClient({"222": 2}), store, now=Clock()).run_once()
+    (run,) = store.last_runs()
+    assert run["status"] == "partial" and run["updated"] == 1
+    assert [p["kind"] for p in store.problems(run["id"])] == ["bad_row", "bad_row"]
