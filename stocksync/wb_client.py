@@ -9,6 +9,7 @@ import httpx
 from .config import Settings
 
 http_log = logging.getLogger("stocksync.http")
+log = logging.getLogger("stocksync.wb")
 
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 MAX_RETRY_WAIT_SEC = 60.0
@@ -50,20 +51,36 @@ class WBClient:
         return self._json("GET", f"{self.s.marketplace_url}/api/v3/warehouses")
 
     def fetch_barcode_map(self) -> dict[str, int]:
-        """Баркод -> chrtId по всем карточкам продавца (пагинация курсором)."""
+        """Баркод -> chrtId по всем карточкам продавца.
+
+        Учебный WB при обходе по убыванию (порядок по умолчанию) теряет часть карточек
+        (19 из 603 на 06.12.2026), по возрастанию — отдаёт все. Обходим в обоих порядках
+        и объединяем: один лишний обход дешевле, чем товары, которые молча не обновляются.
+        """
+        asc = self._scan_cards(ascending=True)
+        desc = self._scan_cards(ascending=False)
+        if asc.keys() != desc.keys():
+            log.warning("обходы карточек разошлись: по возрастанию %d, по убыванию %d, объединение %d",
+                        len(asc), len(desc), len(asc.keys() | desc.keys()))
         result: dict[str, int] = {}
+        for card in {**desc, **asc}.values():
+            for size in card.get("sizes") or []:
+                for sku in size.get("skus") or []:
+                    result[str(sku)] = int(size["chrtID"])
+        return result
+
+    def _scan_cards(self, ascending: bool) -> dict[int, dict]:
+        """Все карточки одного обхода курсором: nmID -> карточка."""
+        cards: dict[int, dict] = {}
         cursor: dict = {"limit": CARDS_PAGE}
         while True:
-            body = {"settings": {"cursor": cursor, "filter": {"withPhoto": -1}}}
+            body = {"settings": {"sort": {"ascending": ascending}, "cursor": cursor, "filter": {"withPhoto": -1}}}
             data = self._json("POST", f"{self.s.content_url}/content/v2/get/cards/list", body)
-            cards = data.get("cards") or []
-            for card in cards:
-                for size in card.get("sizes") or []:
-                    for sku in size.get("skus") or []:
-                        result[str(sku)] = int(size["chrtID"])
+            page = data.get("cards") or []
+            cards.update((int(c["nmID"]), c) for c in page)
             c = data.get("cursor") or {}
-            if not cards or c.get("total", 0) < CARDS_PAGE:
-                return result
+            if not page or c.get("total", 0) < CARDS_PAGE:
+                return cards
             cursor = {"limit": CARDS_PAGE, "updatedAt": c["updatedAt"], "nmID": c["nmID"]}
 
     def put_stocks(self, warehouse_id: int, items: list[tuple[int, int]]) -> PutResult:

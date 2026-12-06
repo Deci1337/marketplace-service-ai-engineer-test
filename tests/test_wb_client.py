@@ -88,23 +88,30 @@ def test_token_never_logged(settings, caplog):
     assert '"chrtId": 1' in caplog.text and "HTTP 204" in caplog.text
 
 
-def test_fetch_barcode_map_paginates(settings):
-    bodies = []
+def card(nm):
+    return {"nmID": nm, "sizes": [{"chrtID": nm * 10, "skus": [f"b{nm}"]}]}
 
-    def page(nm, n):
-        return [{"nmID": nm + i, "sizes": [{"chrtID": (nm + i) * 10, "skus": [f"b{nm + i}"]}]} for i in range(n)]
+
+def test_fetch_barcode_map_paginates_and_unions_both_orders(settings):
+    """Учебный WB при обходе по убыванию теряет карточки — берём объединение двух обходов."""
+    requests = []
 
     def h(req):
-        body = json.loads(req.content)
-        bodies.append(body["settings"]["cursor"])
-        if len(bodies) == 1:
-            return httpx.Response(200, json={"cards": page(0, 100), "cursor": {"updatedAt": "t1", "nmID": 99, "total": 100}})
-        return httpx.Response(200, json={"cards": page(100, 5), "cursor": {"updatedAt": "t2", "nmID": 104, "total": 5}})
+        s = json.loads(req.content)["settings"]
+        requests.append(s)
+        asc, cur = s["sort"]["ascending"], s["cursor"]
+        if "nmID" not in cur:  # первая страница: 100 карточек
+            return httpx.Response(200, json={"cards": [card(i) for i in range(100)],
+                                             "cursor": {"updatedAt": "t1", "nmID": 99, "total": 100}})
+        # вторая страница: по убыванию карточка 104 «теряется»
+        last = [card(i) for i in range(100, 105 if asc else 104)]
+        return httpx.Response(200, json={"cards": last, "cursor": {"updatedAt": "t2", "nmID": 0, "total": len(last)}})
 
     c, _ = client_with(settings, h)
     m = c.fetch_barcode_map()
     assert len(m) == 105 and m["b0"] == 0 and m["b104"] == 1040
-    assert bodies[1] == {"limit": 100, "updatedAt": "t1", "nmID": 99}
+    assert [r["sort"]["ascending"] for r in requests] == [True, True, False, False]
+    assert requests[1]["cursor"] == {"limit": 100, "updatedAt": "t1", "nmID": 99}
 
 
 def test_read_error_raises(settings):
