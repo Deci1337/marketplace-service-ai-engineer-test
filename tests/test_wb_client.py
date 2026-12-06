@@ -1,0 +1,114 @@
+import json
+import logging
+
+import httpx
+import pytest
+
+from stocksync.wb_client import WBClient, WBError
+
+
+def client_with(settings, handler):
+    sleeps: list[float] = []
+    c = WBClient(settings, httpx.Client(transport=httpx.MockTransport(handler)), sleep=sleeps.append)
+    return c, sleeps
+
+
+def test_put_sends_chrt_ids_and_auth(settings):
+    seen = {}
+
+    def h(req):
+        seen["url"] = str(req.url)
+        seen["auth"] = req.headers["Authorization"]
+        seen["body"] = json.loads(req.content)
+        return httpx.Response(204)
+
+    c, _ = client_with(settings, h)
+    r = c.put_stocks(7, [(11, 5), (12, 0)])
+    assert r.ok and r.status == 204
+    assert seen["url"] == "https://mp.test/api/v3/stocks/7"
+    assert seen["auth"] == "secret-token-123456"
+    assert seen["body"] == {"stocks": [{"chrtId": 11, "amount": 5}, {"chrtId": 12, "amount": 0}]}
+
+
+def test_retries_5xx_then_succeeds_with_backoff(settings):
+    statuses = iter([503, 500, 204])
+    c, sleeps = client_with(settings, lambda req: httpx.Response(next(statuses)))
+    assert c.put_stocks(1, [(1, 1)]).ok
+    assert sleeps == [1.0, 2.0]
+
+
+def test_429_honours_retry_header(settings):
+    responses = iter([httpx.Response(429, headers={"X-Ratelimit-Retry": "3"}), httpx.Response(204)])
+    c, sleeps = client_with(settings, lambda req: next(responses))
+    assert c.put_stocks(1, [(1, 1)]).ok
+    assert sleeps == [3.0]
+
+
+def test_4xx_is_not_retried(settings):
+    calls = []
+
+    def h(req):
+        calls.append(1)
+        return httpx.Response(409, json={"code": "Conflict"})
+
+    c, sleeps = client_with(settings, h)
+    r = c.put_stocks(1, [(1, 1)])
+    assert not r.ok and r.status == 409 and "Conflict" in r.body
+    assert len(calls) == 1 and sleeps == []
+
+
+def test_gives_up_after_max_attempts(make_settings):
+    calls = []
+
+    def h(req):
+        calls.append(1)
+        return httpx.Response(500)
+
+    c, sleeps = client_with(make_settings(max_attempts=3), h)
+    r = c.put_stocks(1, [(1, 1)])
+    assert not r.ok and r.status == 500
+    assert len(calls) == 3 and sleeps == [1.0, 2.0]
+
+
+def test_network_error_retried_then_reported(make_settings):
+    def h(req):
+        raise httpx.ConnectError("boom")
+
+    c, sleeps = client_with(make_settings(max_attempts=2), h)
+    r = c.put_stocks(1, [(1, 1)])
+    assert not r.ok and r.status is None and "сетевая ошибка" in r.body
+    assert sleeps == [1.0]
+
+
+def test_token_never_logged(settings, caplog):
+    c, _ = client_with(settings, lambda req: httpx.Response(204))
+    with caplog.at_level(logging.INFO, logger="stocksync.http"):
+        c.put_stocks(1, [(1, 1)])
+    assert "secret-token-123456" not in caplog.text
+    assert '"chrtId": 1' in caplog.text and "HTTP 204" in caplog.text
+
+
+def test_fetch_barcode_map_paginates(settings):
+    bodies = []
+
+    def page(nm, n):
+        return [{"nmID": nm + i, "sizes": [{"chrtID": (nm + i) * 10, "skus": [f"b{nm + i}"]}]} for i in range(n)]
+
+    def h(req):
+        body = json.loads(req.content)
+        bodies.append(body["settings"]["cursor"])
+        if len(bodies) == 1:
+            return httpx.Response(200, json={"cards": page(0, 100), "cursor": {"updatedAt": "t1", "nmID": 99, "total": 100}})
+        return httpx.Response(200, json={"cards": page(100, 5), "cursor": {"updatedAt": "t2", "nmID": 104, "total": 5}})
+
+    c, _ = client_with(settings, h)
+    m = c.fetch_barcode_map()
+    assert len(m) == 105 and m["b0"] == 0 and m["b104"] == 1040
+    assert bodies[1] == {"limit": 100, "updatedAt": "t1", "nmID": 99}
+
+
+def test_read_error_raises(settings):
+    c, _ = client_with(settings, lambda req: httpx.Response(401, text="unauthorized"))
+    with pytest.raises(WBError) as e:
+        c.list_warehouses()
+    assert e.value.status == 401

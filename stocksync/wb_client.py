@@ -1,0 +1,135 @@
+"""HTTP-клиент WB: только чтение складов/карточек и запись остатков."""
+import json
+import logging
+import time
+from dataclasses import dataclass
+
+import httpx
+
+from .config import Settings
+
+http_log = logging.getLogger("stocksync.http")
+
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+MAX_RETRY_WAIT_SEC = 60.0
+CARDS_PAGE = 100
+
+
+class WBError(Exception):
+    def __init__(self, message: str, status: int | None = None, body: str = ""):
+        super().__init__(message)
+        self.status = status
+        self.body = body
+
+
+@dataclass(frozen=True)
+class PutResult:
+    ok: bool
+    status: int | None  # None — не достучались (сеть) после всех попыток
+    body: str
+
+
+def mask_token(token: str) -> str:
+    return token[:4] + "***" if len(token) > 8 else "***"
+
+
+class WBClient:
+    def __init__(self, settings: Settings, http: httpx.Client | None = None, sleep=time.sleep, clock=time.monotonic):
+        self.s = settings
+        self.http = http or httpx.Client(timeout=30)
+        self.sleep = sleep
+        self.clock = clock
+        self._last_request_at: float | None = None
+
+    # --- публичные методы ---
+
+    def ping(self) -> dict:
+        return self._json("GET", f"{self.s.common_url}/ping")
+
+    def list_warehouses(self) -> list[dict]:
+        return self._json("GET", f"{self.s.marketplace_url}/api/v3/warehouses")
+
+    def fetch_barcode_map(self) -> dict[str, int]:
+        """Баркод -> chrtId по всем карточкам продавца (пагинация курсором)."""
+        result: dict[str, int] = {}
+        cursor: dict = {"limit": CARDS_PAGE}
+        while True:
+            body = {"settings": {"cursor": cursor, "filter": {"withPhoto": -1}}}
+            data = self._json("POST", f"{self.s.content_url}/content/v2/get/cards/list", body)
+            cards = data.get("cards") or []
+            for card in cards:
+                for size in card.get("sizes") or []:
+                    for sku in size.get("skus") or []:
+                        result[str(sku)] = int(size["chrtID"])
+            c = data.get("cursor") or {}
+            if not cards or c.get("total", 0) < CARDS_PAGE:
+                return result
+            cursor = {"limit": CARDS_PAGE, "updatedAt": c["updatedAt"], "nmID": c["nmID"]}
+
+    def put_stocks(self, warehouse_id: int, items: list[tuple[int, int]]) -> PutResult:
+        """items: [(chrtId, amount)]. Успех — 204."""
+        body = {"stocks": [{"chrtId": c, "amount": a} for c, a in items]}
+        try:
+            r = self._request("PUT", f"{self.s.marketplace_url}/api/v3/stocks/{warehouse_id}", body)
+        except httpx.TransportError as e:
+            return PutResult(False, None, f"сетевая ошибка: {e!r}")
+        return PutResult(r.is_success, r.status_code, r.text)
+
+    # --- внутреннее ---
+
+    def _json(self, method: str, url: str, body: dict | None = None):
+        try:
+            r = self._request(method, url, body)
+        except httpx.TransportError as e:
+            raise WBError(f"{method} {url}: сетевая ошибка {e!r}") from e
+        if not r.is_success:
+            raise WBError(f"{method} {url}: HTTP {r.status_code}", r.status_code, r.text)
+        return r.json()
+
+    def _request(self, method: str, url: str, body: dict | None) -> httpx.Response:
+        """Повторяет 429/5xx/сетевые ошибки с растущей паузой; 4xx возвращает сразу."""
+        headers = {"Authorization": self.s.wb_token}
+        for attempt in range(1, self.s.max_attempts + 1):
+            self._throttle()
+            self._log_request(method, url, body, attempt)
+            try:
+                r = self.http.request(method, url, json=body, headers=headers)
+            except httpx.TransportError as e:
+                http_log.warning("<- %s %s: сетевая ошибка %r", method, url, e)
+                if attempt == self.s.max_attempts:
+                    raise
+                self.sleep(self._backoff(attempt))
+                continue
+            http_log.info("<- %s %s: HTTP %s %s", method, url, r.status_code, r.text)
+            if r.status_code not in RETRY_STATUSES or attempt == self.s.max_attempts:
+                return r
+            self.sleep(self._retry_wait(r, attempt))
+        raise AssertionError("unreachable")
+
+    def _throttle(self) -> None:
+        if self._last_request_at is not None:
+            wait = self.s.request_interval_sec - (self.clock() - self._last_request_at)
+            if wait > 0:
+                self.sleep(wait)
+        self._last_request_at = self.clock()
+
+    @staticmethod
+    def _backoff(attempt: int) -> float:
+        return min(2.0 ** (attempt - 1), MAX_RETRY_WAIT_SEC)  # 1, 2, 4, 8...
+
+    def _retry_wait(self, r: httpx.Response, attempt: int) -> float:
+        if r.status_code == 429:
+            for h in ("X-Ratelimit-Retry", "Retry-After"):
+                try:
+                    return min(max(float(r.headers[h]), 0.0), MAX_RETRY_WAIT_SEC)
+                except (KeyError, ValueError):
+                    pass
+        return self._backoff(attempt)
+
+    def _log_request(self, method: str, url: str, body: dict | None, attempt: int) -> None:
+        http_log.info(
+            "-> %s %s attempt=%d headers=%s body=%s",
+            method, url, attempt,
+            json.dumps({"Authorization": mask_token(self.s.wb_token)}),
+            json.dumps(body, ensure_ascii=False) if body is not None else "",
+        )
