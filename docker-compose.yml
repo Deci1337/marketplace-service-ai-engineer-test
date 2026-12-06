@@ -1,0 +1,16 @@
+services:
+  stocksync:
+    build: .
+    env_file: .env
+    environment:
+      STOCKS_FILE: /exchange/stocks.csv
+      DB_PATH: /app/data/stocksync.db
+      LOG_DIR: /app/logs
+      PORT: "8080"
+    ports:
+      - "${PORT:-8080}:8080"
+    volumes:
+      - ${EXCHANGE_DIR:-./exchange}:/exchange:ro
+      - ./data:/app/data
+      - ./logs:/app/logs
+    restart: unless-stopped
