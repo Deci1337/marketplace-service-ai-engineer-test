@@ -108,16 +108,18 @@ class WBClient:
         headers = {"Authorization": self.s.wb_token}
         for attempt in range(1, self.s.max_attempts + 1):
             self._throttle()
-            self._log_request(method, url, body, attempt)
             try:
-                r = self.http.request(method, url, json=body, headers=headers)
+                req = self.http.build_request(method, url, json=body, headers=headers)
+                self._log_request(req, body, attempt)
+                r = self.http.send(req)
             except httpx.TransportError as e:
                 http_log.warning("<- %s %s: сетевая ошибка %r", method, url, e)
                 if attempt == self.s.max_attempts:
                     raise
                 self.sleep(self._backoff(attempt))
                 continue
-            http_log.info("<- %s %s: HTTP %s %s", method, url, r.status_code, r.text)
+            http_log.info("<- %s %s: HTTP %s headers=%s body=%s", method, url, r.status_code,
+                          json.dumps(dict(r.headers), ensure_ascii=False), r.text)
             if r.status_code not in RETRY_STATUSES or attempt == self.s.max_attempts:
                 return r
             self.sleep(self._retry_wait(r, attempt))
@@ -143,10 +145,11 @@ class WBClient:
                     pass
         return self._backoff(attempt)
 
-    def _log_request(self, method: str, url: str, body: dict | None, attempt: int) -> None:
+    def _log_request(self, req: httpx.Request, body: dict | None, attempt: int) -> None:
+        headers = dict(req.headers)
+        headers["authorization"] = mask_token(self.s.wb_token)
         http_log.info(
             "-> %s %s attempt=%d headers=%s body=%s",
-            method, url, attempt,
-            json.dumps({"Authorization": mask_token(self.s.wb_token)}),
+            req.method, req.url, attempt, json.dumps(headers, ensure_ascii=False),
             json.dumps(body, ensure_ascii=False) if body is not None else "",
         )
