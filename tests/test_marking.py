@@ -93,29 +93,44 @@ class FakeClient:
         return PutResult(self.supply_ok, 204 if self.supply_ok else 409, "")
 
 
-def test_apply_code_then_supply_and_rerun_does_nothing(tmp_path):
+def test_apply_supply_then_code_and_rerun_does_nothing(tmp_path):
+    """Учебный WB даёт 409 на код для задания вне поставки — поэтому сначала поставка."""
     store, c = Store(str(tmp_path / "db")), FakeClient()
     apply(real_plan(), c, store, "маркировка")
-    assert c.calls == [("sgtin", 5000002488), ("sgtin", 5000002489), ("supply", "маркировка"),
-                       ("add", 5000002488), ("add", 5000002489)]
-    assert {m["status"] for m in store.marking()} == {"in_supply"}
+    assert c.calls == [("supply", "маркировка"), ("add", 5000002488), ("add", 5000002489),
+                       ("sgtin", 5000002488), ("sgtin", 5000002489)]
+    assert {(m["status"], m["supply_id"]) for m in store.marking()} == {("done", "WB-GI-1")}
     c.calls.clear()
     apply(real_plan(store.marking()), c, store, "маркировка")
     assert c.calls == []  # перезапуск: ни кода второй раз, ни второй поставки
 
 
-def test_rejected_code_order_not_added_to_supply(tmp_path):
+def test_rejected_code_is_retried_next_run_without_new_supply(tmp_path):
     store, c = Store(str(tmp_path / "db")), FakeClient(sgtin_ok=False)
     out = apply(real_plan(), c, store, "маркировка")
-    assert ("supply", "маркировка") not in c.calls and all(k == "sgtin" for k, _ in c.calls)
-    assert {m["status"] for m in store.marking()} == {"failed"} and "не принял код" in out[0]
-
-
-def test_supply_failure_is_resumed_into_same_supply(tmp_path):
-    store, c = Store(str(tmp_path / "db")), FakeClient(supply_ok=False)
-    apply(real_plan(), c, store, "маркировка")
-    assert {m["status"] for m in store.marking()} == {"attached"}
+    assert {m["status"] for m in store.marking()} == {"in_supply"} and "не принял код" in out[-1]
     c2 = FakeClient()
     apply(real_plan(store.marking()), c2, store, "маркировка")
-    assert c2.calls == [("add", 5000002488), ("add", 5000002489)]  # код повторно не шлём, поставку не создаём
-    assert {m["status"] for m in store.marking()} == {"in_supply"}
+    assert c2.calls == [("sgtin", 5000002488), ("sgtin", 5000002489)]
+    assert {m["status"] for m in store.marking()} == {"done"}
+
+
+def test_supply_failure_resumed_into_same_supply_and_code_only_after(tmp_path):
+    store, c = Store(str(tmp_path / "db")), FakeClient(supply_ok=False)
+    apply(real_plan(), c, store, "маркировка")
+    assert ("sgtin", 5000002488) not in c.calls  # не в поставке — код не шлём
+    assert {(m["status"], m["supply_id"]) for m in store.marking()} == {("reserved", "WB-GI-1")}
+    c2 = FakeClient()
+    apply(real_plan(store.marking()), c2, store, "маркировка")
+    assert c2.calls == [("add", 5000002488), ("add", 5000002489), ("sgtin", 5000002488), ("sgtin", 5000002489)]
+
+
+def test_old_failed_rows_are_retried_from_start(tmp_path):
+    """Строки от прошлого порядка шагов (код отклонён 409, статус failed) повторяются с поставки."""
+    store = Store(str(tmp_path / "db"))
+    for oid, code in real_plan().assign:
+        store.marking_reserve(code.code, oid, "t")
+        store.marking_update(oid, "failed", "t", error="код: HTTP 409")
+    c = FakeClient()
+    apply(real_plan(store.marking()), c, store, "маркировка")
+    assert c.calls[0] == ("supply", "маркировка") and {m["status"] for m in store.marking()} == {"done"}

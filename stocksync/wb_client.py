@@ -122,7 +122,8 @@ class WBClient:
                 for size in c.get("sizes") or [] for sku in size.get("skus") or []}
 
     def create_supply(self, name: str) -> str:
-        return str(self._json("POST", f"{self.s.marketplace_url}/api/v3/supplies", {"name": name})["id"])
+        """Без повторов: POST не идемпотентен, повтор после потерянного ответа создал бы вторую поставку."""
+        return str(self._json("POST", f"{self.s.marketplace_url}/api/v3/supplies", {"name": name}, attempts=1)["id"])
 
     def attach_sgtin(self, order_id: int, code: str) -> PutResult:
         """Код маркировки Честного знака к сборочному заданию. Успех — 204."""
@@ -140,19 +141,20 @@ class WBClient:
 
     # --- внутреннее ---
 
-    def _json(self, method: str, url: str, body: dict | None = None):
+    def _json(self, method: str, url: str, body: dict | None = None, attempts: int | None = None):
         try:
-            r = self._request(method, url, body)
+            r = self._request(method, url, body, attempts)
         except httpx.TransportError as e:
             raise WBError(f"{method} {url}: сетевая ошибка {e!r}") from e
         if not r.is_success:
             raise WBError(f"{method} {url}: HTTP {r.status_code}", r.status_code, r.text)
         return r.json()
 
-    def _request(self, method: str, url: str, body: dict | None) -> httpx.Response:
+    def _request(self, method: str, url: str, body: dict | None, attempts: int | None = None) -> httpx.Response:
         """Повторяет 429/5xx/сетевые ошибки с растущей паузой; 4xx возвращает сразу."""
         headers = {"Authorization": self.s.wb_token}
-        for attempt in range(1, self.s.max_attempts + 1):
+        max_attempts = attempts or self.s.max_attempts
+        for attempt in range(1, max_attempts + 1):
             self._throttle()
             try:
                 req = self.http.build_request(method, url, json=body, headers=headers)
@@ -160,13 +162,13 @@ class WBClient:
                 r = self.http.send(req)
             except httpx.TransportError as e:
                 http_log.warning("<- %s %s: сетевая ошибка %r", method, url, e)
-                if attempt == self.s.max_attempts:
+                if attempt == max_attempts:
                     raise
                 self.sleep(self._backoff(attempt))
                 continue
             http_log.info("<- %s %s: HTTP %s headers=%s body=%s", method, url, r.status_code,
                           json.dumps(dict(r.headers), ensure_ascii=False), r.text)
-            if r.status_code not in RETRY_STATUSES or attempt == self.s.max_attempts:
+            if r.status_code not in RETRY_STATUSES or attempt == max_attempts:
                 return r
             self.sleep(self._retry_wait(r, attempt))
         raise AssertionError("unreachable")

@@ -84,33 +84,44 @@ def plan(codes: list[Code], orders: list[dict], statuses: dict[int, dict], marke
 
 
 def apply(p: Plan, client, store: Store, supply_name: str, now=lambda: datetime.now(timezone.utc).isoformat()) -> list[str]:
-    """Сначала код (без него задание не уедет), потом поставка. Возвращает строки отчёта.
-    Код занимается в базе до запроса к WB: повторный запуск не прикрепит его второй раз
-    и продолжит с того шага, где остановился."""
+    """Сначала задание в поставку, потом код: учебный WB отвечает 409 FailedToUpdateMeta на код
+    для задания вне поставки (проверено 06.12). Поставку не закрываем — её закрывает склад (заказчик).
+
+    Шаги записаны в таблице marking: reserved -> in_supply -> done. Код занимается в базе до
+    запроса к WB, id поставки сохраняется сразу после создания. Повторный запуск продолжает
+    с того шага, где остановился: код не уходит второй раз, вторая поставка не создаётся.
+    failed — старый статус (до смены порядка шагов), повторяется с начала."""
     out: list[str] = []
     for oid, c in p.assign:
         try:
             store.marking_reserve(c.code, oid, now())
         except sqlite3.IntegrityError:
             out.append(f"задание {oid}: код уже занят — пропущено")
+    rows = store.marking()
+    todo = [m for m in rows if m["status"] in ("reserved", "attaching", "failed", "attached")]
+    if todo:
+        supply_id = next((m["supply_id"] for m in rows if m["supply_id"]), None)
+        if supply_id is None:
+            supply_id = client.create_supply(supply_name)
+            for m in todo:
+                store.marking_update(m["order_id"], m["status"], now(), supply_id=supply_id)
+            out.append(f"создана поставка {supply_id}")
+        for m in todo:
+            r = client.add_to_supply(supply_id, m["order_id"])
+            if r.ok:
+                store.marking_update(m["order_id"], "in_supply", now(), supply_id=supply_id)
+            else:
+                store.marking_update(m["order_id"], "reserved", now(), supply_id=supply_id,
+                                     error=f"поставка: HTTP {r.status}: {r.body[:300]}")
+                out.append(f"задание {m['order_id']}: не добавлено в поставку {supply_id} (HTTP {r.status}) {r.body[:200]}")
+    for m in store.marking():
+        if m["status"] != "in_supply":
             continue
-        r = client.attach_sgtin(oid, c.code)
-        if not r.ok:
-            store.marking_update(oid, "failed", now(), error=f"код: HTTP {r.status}: {r.body[:300]}")
-            out.append(f"задание {oid}: WB не принял код (HTTP {r.status}) {r.body[:200]}")
-            continue
-        store.marking_update(oid, "attached", now())
-    pending = [m for m in store.marking() if m["status"] == "attached"]
-    if not pending:
-        return out
-    supply_id = next((m["supply_id"] for m in pending if m["supply_id"]), None) or client.create_supply(supply_name)
-    for m in pending:
-        r = client.add_to_supply(supply_id, m["order_id"])
+        r = client.attach_sgtin(m["order_id"], m["code"])
         if r.ok:
-            store.marking_update(m["order_id"], "in_supply", now(), supply_id=supply_id)
-            out.append(f"задание {m['order_id']}: код прикреплён, в поставке {supply_id}")
+            store.marking_update(m["order_id"], "done", now())
+            out.append(f"задание {m['order_id']}: в поставке {m['supply_id']}, код прикреплён")
         else:
-            store.marking_update(m["order_id"], "attached", now(), supply_id=supply_id,
-                                 error=f"поставка: HTTP {r.status}: {r.body[:300]}")
-            out.append(f"задание {m['order_id']}: код прикреплён, в поставку не добавлено (HTTP {r.status})")
+            store.marking_update(m["order_id"], "in_supply", now(), error=f"код: HTTP {r.status}: {r.body[:300]}")
+            out.append(f"задание {m['order_id']}: в поставке {m['supply_id']}, WB не принял код (HTTP {r.status}) {r.body[:200]}")
     return out

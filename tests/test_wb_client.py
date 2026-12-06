@@ -135,3 +135,30 @@ def test_list_orders_pages_by_next_cursor(settings, monkeypatch):
     c, _ = client_with(settings, h)
     assert [o["id"] for o in c.list_orders(0, 10)] == [1, 2, 3]
     assert urls == ["0", "2"]
+
+
+def test_create_supply_is_not_retried_on_5xx(settings):
+    """POST не идемпотентен: повтор после потерянного ответа создал бы вторую поставку."""
+    calls = []
+
+    def h(req):
+        calls.append(req.method)
+        return httpx.Response(503)
+
+    c, _ = client_with(settings, h)
+    with pytest.raises(WBError):
+        c.create_supply("маркировка")
+    assert calls == ["POST"]
+
+
+def test_sgtin_body_keeps_gs_separator(settings):
+    seen = {}
+
+    def h(req):
+        seen["url"], seen["body"] = str(req.url), json.loads(req.content)
+        return httpx.Response(204)
+
+    c, _ = client_with(settings, h)
+    code = "010208396069250621MNVU1uy4583V1\x1d93g333"
+    assert c.attach_sgtin(5, code).ok
+    assert seen == {"url": "https://mp.test/api/v3/orders/5/meta/sgtin", "body": {"sgtins": [code]}}

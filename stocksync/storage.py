@@ -41,7 +41,7 @@ MIGRATIONS = [
     CREATE TABLE marking (
         code TEXT PRIMARY KEY,
         order_id INTEGER NOT NULL UNIQUE,
-        status TEXT NOT NULL,          -- attaching | attached | in_supply | failed
+        status TEXT NOT NULL,          -- reserved | in_supply | done (раньше: attaching | attached | failed)
         supply_id TEXT,
         error TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL
@@ -135,7 +135,7 @@ class Store:
     def marking_reserve(self, code: str, order_id: int, now: str) -> None:
         """Занять код за заданием. sqlite3.IntegrityError, если код или задание уже заняты."""
         with closing(self._connect()) as conn, conn:
-            conn.execute("INSERT INTO marking (code, order_id, status, updated_at) VALUES (?, ?, 'attaching', ?)",
+            conn.execute("INSERT INTO marking (code, order_id, status, updated_at) VALUES (?, ?, 'reserved', ?)",
                          (code, order_id, now))
 
     def marking_update(self, order_id: int, status: str, now: str, supply_id: str | None = None, error: str = "") -> None:
