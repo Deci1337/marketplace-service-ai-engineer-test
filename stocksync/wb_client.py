@@ -131,7 +131,9 @@ class WBClient:
         return self._put_result("PUT", f"{self.s.marketplace_url}/api/v3/orders/{order_id}/meta/sgtin", {"sgtins": [code]})
 
     def add_to_supply(self, supply_id: str, order_id: int) -> PutResult:
-        return self._put_result("PATCH", f"{self.s.marketplace_url}/api/v3/supplies/{supply_id}/orders/{order_id}", None)
+        # Старый PATCH /api/v3/supplies/{id}/orders/{orderId} учебный WB не знает (404 path not found)
+        return self._put_result("PATCH", f"{self.s.marketplace_url}/api/marketplace/v3/supplies/{supply_id}/orders",
+                                {"orders": [order_id]})
 
     def _put_result(self, method: str, url: str, body: dict | None) -> PutResult:
         try:

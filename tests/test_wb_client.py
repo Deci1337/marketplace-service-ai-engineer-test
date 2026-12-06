@@ -173,3 +173,15 @@ def test_create_supply_retries_429(settings):
 
     c, _ = client_with(settings, h)
     assert c.create_supply("маркировка") == "WB-GI-7" and calls == ["POST", "POST"]
+
+
+def test_add_to_supply_uses_current_method(settings):
+    seen = {}
+
+    def h(req):
+        seen.update(method=req.method, url=str(req.url), body=json.loads(req.content))
+        return httpx.Response(204)
+
+    c, _ = client_with(settings, h)
+    assert c.add_to_supply("WB-GI-1", 5).ok
+    assert seen == {"method": "PATCH", "url": "https://mp.test/api/marketplace/v3/supplies/WB-GI-1/orders", "body": {"orders": [5]}}
