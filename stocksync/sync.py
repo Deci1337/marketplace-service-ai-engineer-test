@@ -64,6 +64,7 @@ class Syncer:
             return
         report.rows_bad = len(parsed.bad_rows)
         report.problems += [Problem("bad_row", b.barcode, b.value, b.reason, b.line) for b in parsed.bad_rows]
+        report.problems += [Problem("zeroed", z.barcode, z.value, z.reason, z.line) for z in parsed.zeroed]
         if not parsed.stocks:
             report.status = "error"
             report.message = "в файле нет ни одной корректной строки — на WB ничего не отправлено"

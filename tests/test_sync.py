@@ -75,7 +75,7 @@ def test_wrong_format_touches_nothing(settings):
 
 
 def test_all_rows_bad_touches_nothing(settings):
-    write(settings, "баркод;остаток\n111;-1\n")
+    write(settings, "баркод;остаток\n111;н/д\n")
     c = FakeClient({"111": 1})
     r = make(settings, c).run_once()
     assert r.status == "error" and c.puts == [] and r.rows_bad == 1
@@ -88,10 +88,11 @@ def test_real_export_sent_in_batches(make_settings):
     c = FakeClient({b: i for i, b in enumerate(barcodes)})
     r = make(s, c).run_once()
     assert r.status == "partial"  # битые строки в файле есть
-    assert [len(items) for _, items in c.puts] == [1000, 1000, 1000, 29]
+    assert [len(items) for _, items in c.puts] == [1000, 1000, 1000, 31]
     assert all(wid == 7 for wid, _ in c.puts)
-    assert r.updated == r.sent == 3029 and r.failed == 0
-    assert r.rows_total == 3038 and r.rows_bad == 7
+    assert r.updated == r.sent == 3031 and r.failed == 0
+    assert r.rows_total == 3038 and r.rows_bad == 5
+    assert sorted(p.barcode for p in r.problems if p.kind == "zeroed") == ["2016451280692", "2092366999706"]
 
 
 def test_rejected_batch_split_until_bad_item_found(make_settings, settings):
@@ -173,7 +174,7 @@ def test_barcodes_of_one_size_are_summed(settings):
 
 
 def test_size_skipped_if_sibling_barcode_is_bad(settings):
-    write(settings, csv("old;-3", "new;45", "333;3"))
+    write(settings, csv("old;н/д", "new;45", "333;3"))
     c = FakeClient({"old": 9, "new": 9, "333": 3})
     r = make(settings, c).run_once()
     assert c.puts == [(7, [(3, 3)])]
@@ -207,3 +208,13 @@ def test_split_finds_one_bad_item_in_1000_with_few_requests(make_settings):
     assert r.updated == 999 and r.failed == 1
     assert [p.barcode for p in r.problems if p.kind == "wb_rejected"] == ["737"]
     assert len(c.puts) <= 21  # 1 + 2·log2(1000), а не 1001
+
+
+def test_negative_stock_sent_as_zero_and_shown(settings):
+    write(settings, csv("111;-3", "222;5"))
+    c = FakeClient({"111": 1, "222": 2})
+    r = make(settings, c).run_once()
+    assert sorted(c.puts[0][1]) == [(1, 0), (2, 5)]
+    assert r.status == "partial"  # жёлтый: заказчик хочет видеть эти позиции
+    (z,) = [p for p in r.problems if p.kind == "zeroed"]
+    assert z.barcode == "111" and z.value == "-3" and z.line == 2

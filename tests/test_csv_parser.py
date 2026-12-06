@@ -16,16 +16,17 @@ def test_real_export():
     assert r.data_rows == 3038
     reasons = {b.line: b.reason for b in r.bad_rows}
     assert reasons[440] == "остаток не целое число"  # н/д
-    assert reasons[745] == "отрицательный остаток"
     assert reasons[1048] == "пустой остаток"
-    assert reasons[1309] == "отрицательный остаток"
     assert reasons[1860] == "остаток не целое число"  # 12,5
     assert "разными остатками" in reasons[955] and "разными остатками" in reasons[1948]
-    assert len(r.bad_rows) == 7
+    assert len(r.bad_rows) == 5
+    # -3 и -1: ошибка учёта, товара нет — уходят как 0 и показываются отдельно
+    assert [(z.line, z.barcode, z.value) for z in r.zeroed] == [(745, "2016451280692", "-3"), (1309, "2092366999706", "-1")]
+    assert r.stocks["2016451280692"] == 0 and r.stocks["2092366999706"] == 0
     assert "2098694118888" not in r.stocks  # конфликт 164/124 не отправляем
     assert r.stocks["2084660154165"] == 125  # одинаковый дубль схлопнут
-    # 3038 строк - 5 битых - 2 конфликтных - 2 одинаковых повтора
-    assert len(r.stocks) == 3029
+    # 3038 строк - 3 битых - 2 конфликтных - 2 одинаковых повтора
+    assert len(r.stocks) == 3031
     assert r.stocks["2070384698672"] == 152
 
 
@@ -43,7 +44,6 @@ def test_zero_is_valid():
     [
         ("111;", "пустой остаток"),
         (";5", "пустой баркод"),
-        ("111;-1", "отрицательный остаток"),
         ("111;12,5", "остаток не целое число"),
         ("111;1.0", "остаток не целое число"),
         ("111;н/д", "остаток не целое число"),
@@ -79,3 +79,19 @@ def test_wrong_header_rejected():
 def test_non_utf8_rejected():
     with pytest.raises(FileFormatError):
         decode("баркод;остаток".encode("cp1251"))
+
+
+def test_negative_sent_as_zero_and_listed():
+    r = p("111;-5", "222;3")
+    assert r.stocks == {"111": 0, "222": 3} and r.bad_rows == []
+    assert [(z.line, z.value) for z in r.zeroed] == [(2, "-5")]
+
+
+def test_negative_in_conflicting_duplicate_is_rejected_not_zeroed():
+    r = p("111;-1", "111;4")
+    assert r.stocks == {} and r.zeroed == [] and len(r.bad_rows) == 2
+
+
+def test_negative_equal_to_zero_duplicate_collapses():
+    r = p("111;-1", "111;0")
+    assert r.stocks == {"111": 0} and r.bad_rows == []

@@ -23,6 +23,8 @@ class BadRow:
 class ParseResult:
     stocks: dict[str, int] = field(default_factory=dict)  # баркод -> остаток
     bad_rows: list[BadRow] = field(default_factory=list)
+    # Отрицательный остаток — ошибка учёта, товара скорее всего нет (заказчик): отправляем 0 и показываем.
+    zeroed: list[BadRow] = field(default_factory=list)
     data_rows: int = 0  # непустых строк данных (без заголовка)
 
 
@@ -59,6 +61,9 @@ def parse_stocks(text: str) -> ParseResult:
             result.bad_rows.append(BadRow(line_no, barcode, value, reason))
             continue
         amount = int(value)
+        if amount < 0:
+            result.zeroed.append(BadRow(line_no, barcode, value, "отрицательный остаток — ошибка учёта, на WB отправлен 0"))
+            amount = 0
         if barcode in conflicts:
             conflicts[barcode].append((line_no, value))
         elif barcode in seen:
@@ -77,6 +82,7 @@ def parse_stocks(text: str) -> ParseResult:
             )
     result.bad_rows.sort(key=lambda r: r.line)
     result.stocks = {b: a for b, (a, _) in seen.items()}
+    result.zeroed = [z for z in result.zeroed if z.barcode in result.stocks]  # конфликт важнее
     return result
 
 
@@ -88,7 +94,7 @@ def _validate(barcode: str, value: str) -> str | None:
     if not value:
         return "пустой остаток"
     if value.startswith("-") and _AMOUNT_RE.fullmatch(value[1:]):
-        return "отрицательный остаток"
+        return None  # отрицательный остаток: не ошибка строки, а ошибка учёта — см. ParseResult.zeroed
     if not _AMOUNT_RE.fullmatch(value):
         return "остаток не целое число"
     if int(value) > MAX_AMOUNT:
